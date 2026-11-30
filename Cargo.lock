@@ -1450,7 +1450,7 @@ dependencies = [
 
 [[package]]
 name = "arkiv-bindings"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "alloy-contract",
  "alloy-primitives",
@@ -1461,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "arkiv-cli"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "alloy-contract",
  "alloy-network",
@@ -1488,7 +1488,7 @@ dependencies = [
 
 [[package]]
 name = "arkiv-genesis"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "alloy-genesis",
  "alloy-primitives",
@@ -1499,7 +1499,7 @@ dependencies = [
 
 [[package]]
 name = "arkiv-golemdb"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "arkiv-interfaces",
  "arkiv-query",
@@ -1516,7 +1516,7 @@ dependencies = [
 
 [[package]]
 name = "arkiv-golemdb-state"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "alloy-primitives",
  "arkiv-golemdb",
@@ -1525,7 +1525,7 @@ dependencies = [
 
 [[package]]
 name = "arkiv-harness"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "alloy-network",
  "alloy-primitives",
@@ -1543,11 +1543,11 @@ dependencies = [
 
 [[package]]
 name = "arkiv-interfaces"
-version = "1.0.1"
+version = "1.1.0"
 
 [[package]]
 name = "arkiv-prefill"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "alloy-primitives",
  "arkiv-bindings",
@@ -1567,7 +1567,7 @@ dependencies = [
 
 [[package]]
 name = "arkiv-query"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "alloy-primitives",
  "arkiv-interfaces",
@@ -1575,7 +1575,7 @@ dependencies = [
 
 [[package]]
 name = "arkiv-reth"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "alloy-network",
  "alloy-primitives",
@@ -1620,7 +1620,7 @@ dependencies = [
 
 [[package]]
 name = "arkiv-reth-chainspec"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -1642,7 +1642,7 @@ dependencies = [
 
 [[package]]
 name = "arkiv-reth-executor"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "alloy-evm",
  "alloy-primitives",
@@ -1660,7 +1660,7 @@ dependencies = [
 
 [[package]]
 name = "arkiv-reth-golemdbprovider"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -1699,7 +1699,7 @@ dependencies = [
 
 [[package]]
 name = "arkiv-reth-payload-builder"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "alloy-consensus",
  "alloy-network",
@@ -1730,7 +1730,7 @@ dependencies = [
 
 [[package]]
 name = "arkiv-reth-rpc"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -1751,7 +1751,7 @@ dependencies = [
 
 [[package]]
 name = "arkiv-reth-statemanager"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "arkiv-rpc-types"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -1781,7 +1781,7 @@ dependencies = [
 
 [[package]]
 name = "arkiv-tokenomics"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "arkiv-interfaces",
 ]
