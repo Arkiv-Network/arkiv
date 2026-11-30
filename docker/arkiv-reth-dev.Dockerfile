@@ -54,8 +54,12 @@ RUN if [ "$TARGETARCH" = "arm64" ]; then export JEMALLOC_SYS_WITH_LG_PAGE=16; fi
     cargo build --release --locked --bin arkiv-reth --bin arkiv-cli
 
 # ---- runtime ----
-FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8 AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+# Upgrades the packages the base image ships, and installs the rest, from the
+# current Debian security release. CI rebuilds this stage without cache, so a
+# published image never keeps the package versions of an older build.
 RUN apt-get update \
+    && apt-get -y upgrade \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -u 714 -m -s /usr/sbin/nologin arkiv \
