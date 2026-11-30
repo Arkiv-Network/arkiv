@@ -16,13 +16,14 @@ limit plus whatever compute gas the block's transactions left unused. When more 
 than fit, the rest wait for the next block, and they stay invisible while they wait. Nothing about
 the purge appears in the block.
 
-Most of this comes from the design tracked in [#292]. The difference is the budget, and with it the
-purge's place in the block. A fixed 20% before the transactions, as in #292's spec, falls behind
-when most of the gas goes to creating entities. A fixed 60% keeps up, but lets a block do 1.6 times
-the work of a full one, which for the same hardware means a gas limit a quarter lower. A budget that
-grows with the gas the transactions leave unused keeps up while no block does more than 1.2 times
-the work of a full one, and it is known only once they have run. The Cosmos SDK, Substrate and
-Ethereum also clear expired or queued items at the end of the block.
+Most of this comes from the design tracked in [#292], including how the purge is paid for. The
+difference is the budget, and with it the purge's place in the block. A fixed 20% before the
+transactions, as in #292's spec, falls behind when most of the gas goes to creating entities. A
+fixed 60% keeps up, but lets a block do 1.6 times the work of a full one, which for the same
+hardware means a gas limit a quarter lower. A budget that grows with the gas the transactions leave
+unused keeps up while no block does more than 1.2 times the work of a full one, and it is known only
+once they have run. The Cosmos SDK, Substrate and Ethereum also clear expired or queued items at the
+end of the block.
 
 The argument rests on measurements on GolemDB, a model, a randomized check of the rule, a month of
 rabdi's logs, and the experience of those systems. The proposed rule has not run on an Arkiv node
@@ -118,8 +119,13 @@ fixed 60%, and the document says what that choice costs.
 
 The expiry contract does not change: a writer gets the expiry it asked for. Some things are left to
 other work. Freeing disk space belongs to GolemDB's history pruning ([golemdb#142]); the purge only
-takes entities out of the state. Paying for the purge belongs to [#310]; on `main` nothing is
-charged for removal when an entity is created. Re-orgs belong to [#341]; the purge keeps all of its
+takes entities out of the state. Paying for the purge follows #292's spec and is not built yet; on
+`main` nothing is charged for removal when an entity is created. In that spec a create prepays the
+cost of removing its entity, computed from the entity's `#meta` counts, and a patch that raises that
+cost pays the increase. We add a margin to the prepayment, as Pawel's proposal
+(`docs/pawel-pruning-spec-v0.2.md`) does, so that a change of GolemDB's prices between creation and
+removal does not leave it short. Where in the block the purge runs changes none of this, because a
+removal's cost depends only on those counts. Re-orgs belong to [#341]; the purge keeps all of its
 state in the chain's state, so whatever undoes a block undoes its purge. Erasure is not promised;
 the [litepaper] says expiry "does not erase history". Proofs are not designed for, though a purge
 that reads only committed state can be proven later. Chains start from genesis, so no running chain
@@ -267,6 +273,13 @@ removing the largest entity plus one lookup, since a full block leaves nothing m
 share #292's spec already reserves, so nodes are sized as that spec expects: the heaviest block is
 1.2 times a full one, as there.
 
+The gas limit can change after genesis, by up to 1/1024 per block, and the minimum budget follows
+it. So the minimum budget never falls below the cost of removing the largest entity the chain
+allows plus one lookup, computed from GolemDB's limits on fields per entity at the current prices.
+At 20%, and with #292's estimate for the largest entity, that floor matters only if the gas limit
+falls below about 5 million. GolemDB's prices are fixed at genesis today; if they can change later,
+the floor follows them.
+
 ### The rule
 
 The cursor is stored as `purge_cursor` in a reserved record in GolemDB, like the record that tracks
@@ -277,9 +290,10 @@ and `purge_read_cost`, what one lookup costs against the budget.
 At the end of block `N`, after its last transaction, every node runs:
 
 ```
-budget = purge_min_share * gas_limit
-       + (gas_limit - compute gas used by the block's transactions)
-c      = purge_cursor
+minimum = max(purge_min_share * gas_limit,
+              cost of removing the largest entity + purge_read_cost)
+budget  = minimum + (gas_limit - compute gas used by the block's transactions)
+c       = purge_cursor
 
 while c <= N and budget >= purge_read_cost:
     budget -= purge_read_cost
@@ -306,10 +320,10 @@ fixed: expiry block first, then record ID, which is creation order.
 
 The purge stops at the first entity that does not fit and never skips one, or the order would depend
 on sizes. GolemDB already refuses a delete that exceeds the limit it is given, and writes nothing in
-that case. This is why the minimum budget must cover the largest entity the chain allows plus a
-lookup, which the node checks when it reads the genesis. With today's limits of 39 stored fields per
-entity, 36 of them indexed, #292's spec estimates that removal at about 930,000 units, and we
-measured about 300,000. Both are far below 6 million.
+that case. This is why the minimum budget never falls below the cost of removing the largest entity
+the chain allows plus a lookup. With today's limits of 39 stored fields per entity, 36 of them
+indexed, #292's spec estimates that removal at about 930,000 units, and we measured about 300,000.
+Both are far below 6 million.
 
 The budget counts compute gas, not storage gas, because storage gas causes no work in the block: a
 block full of long-lived entities can be full by gas while the node is mostly idle. Each
@@ -344,9 +358,10 @@ entries of such a list without reading all of it.
 
 The transactions of a block cause at most as much GolemDB work as the compute gas they use, and the
 purge does at most the minimum budget plus the compute gas they left unused. So a block does at most
-1.2 times the work of a full block in cost units, whatever its transactions do. The purge's largest
-share is in an empty block: 36 million units, about 425 typical removals and 35 to 60 ms of compute
-(see [Measurement](#measurement)).
+1.2 times the work of a full block in cost units, whatever its transactions do. Only below a gas
+limit of about 5 million would the floor on the minimum budget add more: at most the largest entity
+and one lookup on top of a full block. The purge's largest share is in an empty block: 36 million
+units, about 425 typical removals and 35 to 60 ms of compute (see [Measurement](#measurement)).
 
 Cost units track time for entities of ordinary size. GolemDB charges a deletion by its stored fields
 and not by its bytes ([GolemDB metering], section D5), so an entity with large values takes longer
@@ -358,13 +373,12 @@ GolemDB's cost model, or to a limit on the size of an entity.
 The executor gains the end-of-block step where it seals the block's state today, that is, computes
 its state root (`ArkivEvm::finish` in `crates/arkiv-reth-executor/src/lib.rs`), and adds up the
 compute gas of the block's transactions. A reserved record holds `purge_cursor`, and genesis gains
-`purge_min_share` and `purge_read_cost` with the check on the largest entity. The `purgeExpired`
-transaction goes away, with its signing key, `PURGE_CALLER`, `arkiv-pruning.db`, the code that
-maintains it, `MAX_PURGE_KEYS` and `PURGE_GAS_LIMIT`; that file is the node's only use of Turso, so
-the dependency can go too ([#376]). Operations on expired entities fail with `NotFound`, deletes
-included. Every block seals a state, with or without transactions. The node reports how far the
-cursor is behind the head and what each block purged. The change alters which blocks are valid, so
-it ships with a chain reset.
+`purge_min_share` and `purge_read_cost`. The `purgeExpired` transaction goes away, with its signing
+key, `PURGE_CALLER`, `arkiv-pruning.db`, the code that maintains it, `MAX_PURGE_KEYS` and
+`PURGE_GAS_LIMIT`; that file is the node's only use of Turso, so the dependency can go too ([#376]).
+Operations on expired entities fail with `NotFound`, deletes included. Every block seals a state,
+with or without transactions. The node reports how far the cursor is behind the head and what each
+block purged. The change alters which blocks are valid, so it ships with a chain reset.
 
 ## Evidence
 
@@ -594,9 +608,9 @@ out the right one itself.
 ## Failure cases
 
 Most failure cases are covered above. A wave of expiries only delays removal. The largest entity
-fits the minimum budget. The cursor lives in the state, so restarts, crashes and undone blocks need
-nothing rebuilt. A block whose purge differs from the rule has a different state root and is
-rejected. Three cases need a word of their own.
+always fits the minimum budget, whatever the gas limit. The cursor lives in the state, so restarts,
+crashes and undone blocks need nothing rebuilt. A block whose purge differs from the rule has a
+different state root and is rejected. Three cases need a word of their own.
 
 Someone may keep blocks full to hold the purge back. The waiting entities are invisible, so this
 buys only a delay, and each block of it costs more than the last: 3 times the starting base fee
@@ -613,11 +627,14 @@ is the one case the design cannot bound by itself.
 Unit tests for the rule, on a store: nothing due; one entity; a budget that fits exactly; an entity
 that does not fit; several expiry blocks cleared in one block; more than one page in one expiry
 block; a cursor that never passes the current block; an entity that is already gone; a block that
-leaves only the minimum budget, and one that leaves the whole gas limit.
+leaves only the minimum budget, and one that leaves the whole gas limit; a run of entities of the
+largest size, of which each block removes exactly as many as fit; sizes that cross the budget in the
+middle of a page, which the purge never exceeds; and a gas limit low enough for the floor to apply.
 
 Node tests:
 
 - An entity is gone from the state at the end of its expiry block when the budget allows.
+- An entity that expires in the next block is still in the state after this one.
 - In its expiry block, before the purge runs, every operation on the entity fails with `NotFound`,
   a delete included, and no read returns it.
 - A wave drains over several blocks and stays invisible throughout.
@@ -645,10 +662,9 @@ show](#what-the-evidence-does-not-show).
 4. Whether to expose the cursor and the backlog through RPC ([#220]), and how an option to query
    expired entities ([#375]) fits the first guarantee: what such a query returns would depend on how
    far the purge has got.
-5. Paying for the purge ([#310]), and storage between expiry and purge. An expired entity stays
-   stored until the purge reaches it, while its storage payment ends at expiry; #292's spec lists
-   this as open. With this budget the gap is zero in ordinary blocks and bounded after a wave, but
-   not closed.
+5. Storage between expiry and purge. An expired entity stays stored until the purge reaches it,
+   while its storage payment ends at expiry; #292's spec lists this as open. With this budget the
+   gap is zero in ordinary blocks and bounded after a wave, but not closed.
 
 [#86]: https://github.com/Arkiv-Network/arkiv/pull/86
 [#86 review]: https://github.com/Arkiv-Network/arkiv/pull/86#discussion_r3877615863
