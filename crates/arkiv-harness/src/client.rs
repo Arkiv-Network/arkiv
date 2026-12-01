@@ -9,10 +9,11 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use alloy_network::EthereumWallet;
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256, Bytes};
 use alloy_provider::{Provider, ProviderBuilder};
 use alloy_rpc_types::TransactionReceipt;
 use alloy_signer_local::PrivateKeySigner;
+use alloy_sol_types::SolCall;
 use arkiv_bindings::{IEntityRegistry, Operation};
 use arkiv_reth_executor::ARKIV_ADDRESS;
 
@@ -172,6 +173,38 @@ impl<P: Provider> ArkivClient<P> {
     /// (`false`) — for ops expected to revert.
     pub async fn try_execute(&self, ops: Vec<Operation>) -> bool {
         self.send(ops).await.status()
+    }
+
+    /// Run `ops` as one `execute` from `from` without sending it, on the tip:
+    /// `method` is `eth_call` or `eth_estimateGas`, and `block` overrides the
+    /// block's fields. On a revert, its revert data; any other error panics.
+    pub async fn simulate_execute(
+        &self,
+        method: &str,
+        ops: Vec<Operation>,
+        from: Address,
+        block: Option<&serde_json::Value>,
+    ) -> Result<(), Bytes> {
+        let calldata = IEntityRegistry::executeCall { ops }.abi_encode();
+        let call = serde_json::json!({
+            "from": from,
+            "to": ARKIV_ADDRESS,
+            "data": Bytes::from(calldata),
+        });
+        let params = match block {
+            Some(block) => serde_json::json!([call, "latest", {}, block]),
+            None => serde_json::json!([call, "latest"]),
+        };
+        self.provider
+            .raw_request::<_, serde_json::Value>(method.to_owned().into(), params)
+            .await
+            .map(drop)
+            .map_err(|error| {
+                error
+                    .as_error_resp()
+                    .and_then(|payload| payload.as_revert_data())
+                    .unwrap_or_else(|| panic!("{method} failed without reverting: {error}"))
+            })
     }
 
     /// Submit `ops` as one `execute` transaction and wait for its receipt,

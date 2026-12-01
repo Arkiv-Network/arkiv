@@ -102,6 +102,7 @@ alloy_sol_types::sol! {
         error AttributesNotSorted();
         error EmptyBatch();
         error EmptyMutations(bytes32 entityKey);
+        // Not sent: a write to an expired entity reverts with `EntityNotFound`.
         error EntityExpired(bytes32 entityKey, uint64 expiresAt);
         error EntityNotFound(bytes32 entityKey);
         error ExpiryNotExtended(bytes32 entityKey, uint64 newExpiresAt, uint64 currentExpiresAt);
