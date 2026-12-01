@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, B256, Bytes};
 use alloy_provider::Provider;
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::SolEvent;
@@ -112,14 +112,22 @@ async fn refusal(chain: &Path, store: &Path) -> String {
 
 /// The hash of block `number` on the node `client` reads.
 async fn block_hash(client: &arkiv_harness::ArkivClient<impl Provider>, number: u64) -> B256 {
-    client
+    block_hash_and_root(client, number).await.0
+}
+
+/// The hash and state root of block `number` on the node `client` reads.
+async fn block_hash_and_root(
+    client: &arkiv_harness::ArkivClient<impl Provider>,
+    number: u64,
+) -> (B256, B256) {
+    let header = client
         .provider()
         .get_block_by_number(number.into())
         .await
         .unwrap()
         .unwrap_or_else(|| panic!("block {number}"))
-        .header
-        .hash
+        .header;
+    (header.hash, header.state_root)
 }
 
 /// A copy of the fixture in a new directory, prefilled and finalized: its
@@ -127,6 +135,11 @@ async fn block_hash(client: &arkiv_harness::ArkivClient<impl Provider>, number: 
 /// `funded` are added to the copy's `alloc`, so they can send transactions;
 /// with any, block 0 is no longer `expected.json`'s.
 fn prefilled(funded: &[Address]) -> tempfile::TempDir {
+    prefilled_with(funded, |_| {})
+}
+
+/// [`prefilled`], with the copy changed by `edit` before the prefill.
+fn prefilled_with(funded: &[Address], edit: impl FnOnce(&Path)) -> tempfile::TempDir {
     let work = fixture_copy();
     if !funded.is_empty() {
         edit_json(&work.path().join("genesis.json"), |genesis| {
@@ -136,6 +149,7 @@ fn prefilled(funded: &[Address]) -> tempfile::TempDir {
             }
         });
     }
+    edit(work.path());
     prefill(work.path(), &[]);
     prefill(work.path(), &["--finalize"]);
     work
@@ -309,6 +323,150 @@ async fn a_node_joins_from_a_copy_of_the_block_zero_store() {
     let later = joiner_client.get_entity(created).await;
     assert_eq!(hex_quantity(&later["createdAt"]), created_in, "{later}");
     assert_eq!(later, first_client.get_entity(created).await);
+}
+
+/// The expiry block of the short-lived entity
+/// [`a_block_zero_entity_expires_alike_on_a_producer_and_a_follower`] adds.
+const SHORT_EXPIRY: u64 = 6;
+
+/// A block 0 entity on a producer and a follower: until its expiry block both
+/// serve it and its writes work; from then on both hide it, and every write
+/// from anyone, a mined delete included, reverts with `EntityNotFound`. A
+/// follower restarted across that block agrees on every block's hash and root.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_zero_entity_expires_alike_on_a_producer_and_a_follower() {
+    use alloy_sol_types::SolError;
+
+    let signer: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
+    let owner = signer.address();
+    let stranger = Address::repeat_byte(0xcd);
+    let key = B256::repeat_byte(0xc1);
+    let work = prefilled_with(&[owner], |dir| {
+        let part = dir.join("A0/entities-0001.jsonl");
+        let mut lines = std::fs::read_to_string(&part).unwrap();
+        let entity = json!({
+            "$key": format!("{key:#x}"),
+            "$creator": format!("{owner:#x}"),
+            "$owner": format!("{owner:#x}"),
+            "$expiresAt": SHORT_EXPIRY,
+        });
+        lines.push_str(&format!("{entity}\n"));
+        std::fs::write(&part, lines).unwrap();
+    });
+    let dir = work.path();
+    let follower_store = dir.join("golemdb-block0");
+    std::fs::create_dir_all(&follower_store).unwrap();
+    copy(&dir.join("golemdb"), &follower_store);
+
+    // The producer mines a block for each transaction, so the test decides
+    // where the chain stands.
+    let mut producer = NodeBuilder::new(BIN)
+        .chain(dir.join("genesis.json"))
+        .golemdb_path(dir.join("golemdb"))
+        .http_api("eth,net,admin")
+        .mine_on_transaction()
+        .spawn();
+    let producer_client = connect(&producer.http_url(), signer);
+    producer.wait_ready(&producer_client, READY).await;
+    // Reads both nodes alike, through the same kind of client.
+    let producer_reader = connect_reader(&producer.http_url());
+    let info: Value = producer_client
+        .provider()
+        .raw_request("admin_nodeInfo".into(), json!([]))
+        .await
+        .unwrap();
+    let enode = info["enode"].as_str().expect("an enode").to_owned();
+    let mut follower = NodeBuilder::new(BIN)
+        .dev(false)
+        .chain(dir.join("genesis.json"))
+        .golemdb_path(&follower_store)
+        .arg("--trusted-peers")
+        .arg(enode)
+        .arg("--debug.rpc-consensus-url")
+        .arg(producer.http_url())
+        .spawn();
+    let follower_client = connect_reader(&follower.http_url());
+    follower.wait_ready(&follower_client, READY).await;
+    let nodes = [
+        ("producer", &producer_reader),
+        ("follower", &follower_client),
+    ];
+
+    let payload = Attribute::from_value(
+        Ident32::encode("payload").unwrap(),
+        &AttributeValue::Bytes(b"late".to_vec()),
+        false,
+    )
+    .unwrap();
+    let writes = [
+        Operation::patch(key, vec![payload]),
+        Operation::extend_expiry(key, SHORT_EXPIRY + 100, 0),
+        Operation::transfer_ownership(key, stranger),
+        Operation::delete(key),
+    ];
+    let not_found = Bytes::from(IEntityRegistry::EntityNotFound { entityKey: key }.abi_encode());
+    // Each create mines one block.
+    let mine = || producer_client.execute(vec![Operation::create(0, 0, 100_000, 0, vec![])]);
+
+    // The block before the expiry block, on both nodes.
+    while producer_client.block_number().await < SHORT_EXPIRY - 1 {
+        mine().await;
+    }
+    follower_client
+        .wait_for_block(SHORT_EXPIRY - 1, READY)
+        .await;
+    for (node, client) in nodes {
+        assert!(!client.get_entity(key).await.is_null(), "{node} serves it");
+        for op in &writes {
+            let simulated = client
+                .simulate_execute("eth_call", vec![op.clone()], owner, None)
+                .await;
+            if let Err(error) = simulated {
+                panic!("{node}: a live entity's write reverted: {error}");
+            }
+        }
+    }
+
+    // The follower is down while the producer mines the expiry block, with a
+    // delete of the entity that reverts, and one block more.
+    follower.terminate();
+    assert!(
+        !producer_client
+            .try_execute(vec![Operation::delete(key)])
+            .await,
+        "a delete in the expiry block reverts"
+    );
+    assert_eq!(producer_client.block_number().await, SHORT_EXPIRY);
+    // Today's purge does not remove block 0 entities, so that delete met the
+    // stored record, not a purged one.
+    assert!(producer_reader.debug_entity_exists(key).await);
+    mine().await;
+    follower.restart();
+    follower.wait_ready(&follower_client, READY).await;
+    follower_client
+        .wait_for_block(SHORT_EXPIRY + 1, READY)
+        .await;
+
+    for number in [SHORT_EXPIRY - 1, SHORT_EXPIRY, SHORT_EXPIRY + 1] {
+        assert_eq!(
+            block_hash_and_root(&follower_client, number).await,
+            block_hash_and_root(&producer_reader, number).await,
+            "block {number}"
+        );
+    }
+    for (node, client) in nodes {
+        assert!(client.get_entity(key).await.is_null(), "{node} hides it");
+        assert!(client.debug_entity_exists(key).await, "{node} stores it");
+        for op in &writes {
+            for from in [owner, stranger] {
+                let reverted = client
+                    .simulate_execute("eth_call", vec![op.clone()], from, None)
+                    .await
+                    .expect_err("a write to an expired entity reverts");
+                assert_eq!(reverted, not_found, "{node}, from {from}");
+            }
+        }
+    }
 }
 
 /// Each store an operator can wrongly start a node on is refused with the

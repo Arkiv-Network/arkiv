@@ -1784,6 +1784,110 @@ async fn expired_entity_is_physically_purged() {
     );
 }
 
+/// The two ways a client can run a write without sending it.
+const SIMULATIONS: [&str; 2] = ["eth_call", "eth_estimateGas"];
+
+/// From its expiry block on, every write to an entity reverts with
+/// `EntityNotFound`, for its owner and anyone else, through a transaction,
+/// `eth_call` and `eth_estimateGas`: while its record is still stored, and once
+/// the purge has removed it. The block before, the owner's writes work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_to_an_expired_entity_revert_as_not_found() {
+    use alloy_sol_types::SolError;
+
+    let (_node, client, owner) = spawn_dev_mining_on_demand(DEV_KEY_0).await;
+    client
+        .execute(vec![create_op(SHORT_LIFETIME, Bytes::new(), vec![])])
+        .await;
+    let key = B256::from(derive_entity_address(
+        DEV_CHAIN_ID,
+        &owner.into_array(),
+        EntityCreationNonce::new(0),
+        0,
+    ));
+    let expires_at = hex_quantity(&client.get_entity(key).await["expiresAt"]);
+    let stranger = Address::repeat_byte(0xCD);
+    let writes = [
+        patch_payload(key, Bytes::from_static(b"late")),
+        Operation::extend_expiry(key, expires_at + SHORT_LIFETIME, 0),
+        Operation::transfer_ownership(key, stranger),
+        Operation::delete(key),
+    ];
+    let not_found = Bytes::from(IEntityRegistry::EntityNotFound { entityKey: key }.abi_encode());
+    let assert_not_found = async |block: Option<&serde_json::Value>, when: &str| {
+        for op in &writes {
+            for from in [owner, stranger] {
+                for method in SIMULATIONS {
+                    let reverted = client
+                        .simulate_execute(method, vec![op.clone()], from, block)
+                        .await
+                        .expect_err("a write to an expired entity reverts");
+                    assert_eq!(reverted, not_found, "{method} from {from} {when}");
+                }
+            }
+        }
+    };
+
+    // The block before the expiry block: the record is stored and live.
+    while client.block_number().await < expires_at - 1 {
+        mine_block(&client).await;
+    }
+    assert!(
+        client.debug_entity_exists(key).await,
+        "stored before expiry"
+    );
+    for op in &writes {
+        for method in SIMULATIONS {
+            let simulated = client
+                .simulate_execute(method, vec![op.clone()], owner, None)
+                .await;
+            if let Err(data) = simulated {
+                panic!("{method} of a live entity's write reverted: {data}");
+            }
+        }
+    }
+
+    // The same stored record, run as of the expiry block: it is expired, and
+    // no purge has run yet.
+    let at_expiry = serde_json::json!({ "number": format!("{expires_at:#x}") });
+    assert_not_found(Some(&at_expiry), "as of the expiry block").await;
+
+    // A delete mined in the expiry block reverts, and no read sees the entity.
+    // The purge can run first in that block, so this delete may meet a purged
+    // record; the prefill test mines one that meets a stored record.
+    assert!(
+        !client.try_execute(vec![Operation::delete(key)]).await,
+        "a delete in the expiry block reverts"
+    );
+    assert_eq!(client.block_number().await, expires_at);
+    assert!(client.get_entity(key).await.is_null());
+    assert_not_found(None, "at the expiry block").await;
+    // Calldata that is invalid on its own reverts with its own error first,
+    // whatever the key: here an expiry target that is already past.
+    let dead_on_arrival = Operation::extend_expiry(key, expires_at, 0);
+    let reverted = client
+        .simulate_execute("eth_call", vec![dead_on_arrival], owner, None)
+        .await
+        .expect_err("a dead-on-arrival extend reverts");
+    assert_eq!(
+        reverted,
+        Bytes::from(
+            IEntityRegistry::ExpiryDeadOnArrival {
+                target: expires_at,
+                currentBlock: expires_at,
+            }
+            .abi_encode()
+        )
+    );
+
+    // Once the purge has removed the record, the answer is the same.
+    if client.debug_entity_exists(key).await {
+        mine_to_first_purge(&client, &[key], expires_at).await;
+    }
+    assert!(!client.debug_entity_exists(key).await, "purged");
+    assert_not_found(None, "after the purge").await;
+}
+
 /// The count cap drains one common-expiry cohort over successive blocks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn purge_respects_max_keys_per_block() {

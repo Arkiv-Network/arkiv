@@ -396,7 +396,8 @@ impl<V: StateView, C: CostModel> ArkivExecutor<V, C> {
             Op::Delete { key } => {
                 // The owner and expiry are all it needs: the attributes go
                 // with the record, and GolemDB prices that from its counts.
-                let Some(StoredEntity { entity, .. }) = self.system_fields(state, meter, *key)?
+                let Some(StoredEntity { entity, .. }) =
+                    hide_expired(self.system_fields(state, meter, *key)?, env.block_number)
                 else {
                     return Ok(Err(RevertReason::NotFound { key: *key }));
                 };
@@ -446,7 +447,7 @@ impl<V: StateView, C: CostModel> ArkivExecutor<V, C> {
         u64::try_from(delta.max(0)).map_err(|_| Overflow)
     }
 
-    /// Load as much as `read` says, authorize, check liveness, run the op's
+    /// Load as much as `read` says, check liveness, authorize, run the op's
     /// own check, edit, and write the fields that changed. An expired entity
     /// is not mutable — including by extend.
     #[allow(clippy::too_many_arguments)]
@@ -468,7 +469,7 @@ impl<V: StateView, C: CostModel> ArkivExecutor<V, C> {
         let Some(StoredEntity {
             entity: before,
             meta: meta_before,
-        }) = found
+        }) = hide_expired(found, env.block_number)
         else {
             return Ok(Err(RevertReason::NotFound { key }));
         };
@@ -477,12 +478,6 @@ impl<V: StateView, C: CostModel> ArkivExecutor<V, C> {
                 key,
                 caller: env.caller,
                 owner: before.owner,
-            }));
-        }
-        if before.expires_at <= env.block_number {
-            return Ok(Err(RevertReason::Expired {
-                key,
-                expires_at: before.expires_at,
             }));
         }
         if let Err(reason) = check(&before) {
@@ -583,6 +578,13 @@ fn updates_between(key: EntityAddress, before: &Entity, after: &Entity) -> Optio
             ..EntityUpdates::default()
         })
     .then_some(updates)
+}
+
+/// Hide an entity from a write from its expiry block on, so the write reverts
+/// with `NotFound` whoever sends it: once the purge removes the entity, the
+/// node cannot tell it from a key that never held one.
+fn hide_expired(found: Option<StoredEntity>, block_number: BlockNumber) -> Option<StoredEntity> {
+    found.filter(|stored| stored.entity.expires_at > block_number)
 }
 
 /// Who may perform a mutating op.
@@ -1982,45 +1984,86 @@ mod tests {
         );
     }
 
-    /// Expiry is final: at `expires_at` the owner can no longer mutate — you
-    /// cannot resurrect by extending after the fact.
+    /// Expiry is final: from `expires_at` on every write, delete and extend
+    /// included, finds the entity missing, for the owner and anyone else. The
+    /// block before, the owner's writes and a permitted stranger's extend work,
+    /// and that extend keeps it writable past its old expiry block.
     #[test]
-    fn cannot_mutate_after_expiry() {
+    fn cannot_write_after_expiry() {
         let exec = ArkivExecutor::<View>::new(TEST_SCHEDULE);
         let owner = [2u8; 20];
-
-        let expired_ops = [
+        let stranger = [0xEE; 20];
+        let key = [7u8; 32];
+        // Extendable by anyone, so a stranger's extend passes the owner check.
+        let entity = Entity {
+            creation_flags: CreationFlags::PERMISSIONLESS_EXTENSION,
+            ..sample_entity()
+        };
+        let writes = [
             Op::Patch {
-                key: [7u8; 32],
+                key,
                 mutations: vec![AttributeMutation::set(
                     b"color".to_vec(),
                     AttributeValue::Str("x".into()),
                 )],
             },
             Op::ExtendExpiry {
-                key: [7u8; 32],
+                key,
                 new_expires_at: 999,
             },
             Op::Transfer {
-                key: [7u8; 32],
+                key,
                 new_owner: [9u8; 20],
             },
+            Op::Delete { key },
         ];
+        let last_live_block = entity.expires_at - 1;
 
-        // Block 100 == expires_at, so the entity is expired.
-        for op in expired_ops {
-            let mut view = seeded_view(&[sample_entity()]);
+        for op in &writes {
+            let mut view = seeded_view(std::slice::from_ref(&entity));
             let out = exec
-                .apply(&env(owner, 100), &mut view, std::slice::from_ref(&op))
+                .apply(
+                    &env(owner, last_live_block),
+                    &mut view,
+                    std::slice::from_ref(op),
+                )
                 .unwrap();
-            assert_eq!(
-                out.status,
-                ExecStatus::Reverted,
-                "{:?} should revert post-expiry",
-                op.kind()
-            );
-            assert!(view.get_uncommitted_deltas().unwrap().is_empty());
+            assert_eq!(out.status, ExecStatus::Ok, "{:?} while live", op.kind());
+
+            for caller in [owner, stranger] {
+                let mut view = seeded_view(std::slice::from_ref(&entity));
+                let out = exec
+                    .apply(
+                        &env(caller, entity.expires_at),
+                        &mut view,
+                        std::slice::from_ref(op),
+                    )
+                    .unwrap();
+                assert_eq!(out.status, ExecStatus::Reverted, "{:?}", op.kind());
+                assert_eq!(out.revert, Some(RevertReason::NotFound { key }));
+                assert!(view.get_uncommitted_deltas().unwrap().is_empty());
+            }
         }
+
+        let mut view = seeded_view(std::slice::from_ref(&entity));
+        let out = exec
+            .apply(
+                &env(stranger, last_live_block),
+                &mut view,
+                std::slice::from_ref(&writes[1]),
+            )
+            .unwrap();
+        assert_eq!(out.status, ExecStatus::Ok, "a stranger's extend while live");
+        // Extended in its last live block, it is still writable at its old
+        // expiry block.
+        let out = exec
+            .apply(
+                &env(owner, entity.expires_at),
+                &mut view,
+                std::slice::from_ref(&writes[0]),
+            )
+            .unwrap();
+        assert_eq!(out.status, ExecStatus::Ok, "a patch after the extend");
     }
 
     /// Cost above the supplied gas reverts out of gas, consuming everything and
