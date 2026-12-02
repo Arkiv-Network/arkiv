@@ -37,11 +37,6 @@ pub fn revert_data(reason: &RevertReason) -> Bytes {
             owner: Address::from(*owner),
         }
         .abi_encode(),
-        RevertReason::Expired { key, expires_at } => E::EntityExpired {
-            entityKey: B256::from(*key),
-            expiresAt: *expires_at,
-        }
-        .abi_encode(),
         RevertReason::ReadOnly { key } => E::ReadOnlyEntity {
             entityKey: B256::from(*key),
         }
@@ -175,12 +170,6 @@ mod tests {
         assert_eq!(decoded.caller, Address::repeat_byte(0xAA));
         assert_eq!(decoded.owner, Address::repeat_byte(0xBB));
 
-        let data = revert_data(&RevertReason::Expired {
-            key,
-            expires_at: 42,
-        });
-        assert_eq!(E::EntityExpired::abi_decode(&data).unwrap().expiresAt, 42);
-
         let data = revert_data(&RevertReason::ExpiryNotExtended {
             key,
             new_expires_at: 5,
@@ -285,12 +274,15 @@ mod tests {
     #[test]
     fn far_future_expiries_survive_the_abi_boundary() {
         use IEntityRegistry as E;
-        let data = revert_data(&RevertReason::Expired {
+        let data = revert_data(&RevertReason::ExpiryNotExtended {
             key: [0x11; 32],
-            expires_at: u64::MAX,
+            new_expires_at: u64::MAX - 1,
+            current_expires_at: u64::MAX,
         });
         assert_eq!(
-            E::EntityExpired::abi_decode(&data).unwrap().expiresAt,
+            E::ExpiryNotExtended::abi_decode(&data)
+                .unwrap()
+                .currentExpiresAt,
             u64::MAX
         );
     }

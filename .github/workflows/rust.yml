@@ -112,6 +112,10 @@ jobs:
   # the three sequential builds hit it through the buildx builder's local cache
   # within a run, and through the per-image, per-platform `buildcache` tag on
   # GHCR across runs.
+  #
+  # The `runtime` stage is the exception: it installs Debian packages, and a
+  # cached layer would keep the versions of the day it was first built, so
+  # every run rebuilds it without cache.
   docker:
     needs: [fmt, test]
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
@@ -160,6 +164,7 @@ jobs:
           outputs: ${{ github.event_name == 'push' && format('type=image,name={0}/arkiv-reth,push-by-digest=true,name-canonical=true,push=true', env.REGISTRY) || 'type=cacheonly' }}
           cache-from: type=registry,ref=${{ env.REGISTRY }}/arkiv-reth:buildcache-${{ matrix.arch }}
           cache-to: type=registry,ref=${{ env.REGISTRY }}/arkiv-reth:buildcache-${{ matrix.arch }},mode=max,image-manifest=true,oci-mediatypes=true
+          no-cache-filters: runtime
 
       - id: meta-reth-dev
         uses: docker/metadata-action@v6
@@ -175,6 +180,7 @@ jobs:
           outputs: ${{ github.event_name == 'push' && format('type=image,name={0}/arkiv-reth-dev,push-by-digest=true,name-canonical=true,push=true', env.REGISTRY) || 'type=cacheonly' }}
           cache-from: type=registry,ref=${{ env.REGISTRY }}/arkiv-reth-dev:buildcache-${{ matrix.arch }}
           cache-to: type=registry,ref=${{ env.REGISTRY }}/arkiv-reth-dev:buildcache-${{ matrix.arch }},mode=max,image-manifest=true,oci-mediatypes=true
+          no-cache-filters: runtime
 
       # One artifact per platform, holding an empty file named after each
       # image's digest — the merge job turns those names back into references.

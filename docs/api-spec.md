@@ -513,3 +513,12 @@ shorten (`extend_expiry`), is dead-on-arrival (`target ≤ current`), or breaks
 the lifetime domain (`expiresAt > MAX_EXPIRES_AT`, `minLifetime > MAX_LIFETIME`,
 or a finite `target > current + MAX_LIFETIME`); transfer to zero/self; op auth
 failure (owner-only).
+
+**Expired entities** — from an entity's expiry block on (`current ≥ $expiresAt`),
+every op on it (`patch`, `extend_expiry`, `transfer_ownership`, `delete`), from
+any sender, reverts with `EntityNotFound`, as for a key that never held one.
+The purge removes an expired entity at a time that depends on load, and the
+answer is the same before and after. An op whose calldata is invalid on its
+own, such as a dead-on-arrival expiry or a transfer to the zero address,
+reverts with that error first, whatever the key. `EntityExpired` stays in the
+ABI but is not sent.

@@ -76,18 +76,14 @@ impl ExecOutput {
 pub enum RevertReason {
     /// A `Create` targeted a key that already exists.
     AlreadyExists { key: EntityAddress },
-    /// The op targeted a key with no live entity.
+    /// The op targeted a key with no live entity: none was stored, or it is
+    /// past its expiry block, whether or not the purge has removed it yet.
     NotFound { key: EntityAddress },
     /// The caller isn't the entity's owner.
     NotOwner {
         key: EntityAddress,
         caller: UserAddress,
         owner: UserAddress,
-    },
-    /// A mutation targeted an entity past its expiry.
-    Expired {
-        key: EntityAddress,
-        expires_at: BlockNumber,
     },
     /// A `Patch` targeted an entity created with the `readonly` flag.
     ReadOnly { key: EntityAddress },
@@ -136,11 +132,6 @@ impl fmt::Display for RevertReason {
             Self::NotOwner { key, .. } => {
                 write!(f, "caller does not own entity ")?;
                 hex(f, key)
-            }
-            Self::Expired { key, .. } => {
-                write!(f, "entity ")?;
-                hex(f, key)?;
-                write!(f, " has expired")
             }
             Self::ReadOnly { key } => {
                 write!(f, "entity ")?;
