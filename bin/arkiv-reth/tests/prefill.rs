@@ -16,7 +16,10 @@ use alloy_provider::Provider;
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::SolEvent;
 use arkiv_bindings::{Attribute, AttributeValue, IEntityRegistry, Ident32, Operation};
-use arkiv_harness::{ARKIV_ADDRESS, DEV_KEY_0, NodeBuilder, connect, connect_reader, hex_quantity};
+use arkiv_harness::{
+    ARKIV_ADDRESS, ArkivClient, DEV_KEY_0, NodeBuilder, connect, connect_reader, hex_quantity,
+    result_keys,
+};
 use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_arkiv-reth");
@@ -329,10 +332,11 @@ async fn a_node_joins_from_a_copy_of_the_block_zero_store() {
 /// [`a_block_zero_entity_expires_alike_on_a_producer_and_a_follower`] adds.
 const SHORT_EXPIRY: u64 = 6;
 
-/// A block 0 entity on a producer and a follower: until its expiry block both
-/// serve it and its writes work; from then on both hide it, and every write
-/// from anyone, a mined delete included, reverts with `EntityNotFound`. A
-/// follower restarted across that block agrees on every block's hash and root.
+/// A block 0 entity on a producer and a follower: until its expiry block every
+/// read on both returns it and its writes work; from then on every read hides
+/// it though both still store it, and every write from anyone, a mined delete
+/// included, reverts with `EntityNotFound`. A follower restarted across that
+/// block agrees on every block's hash and root.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_block_zero_entity_expires_alike_on_a_producer_and_a_follower() {
     use alloy_sol_types::SolError;
@@ -349,6 +353,7 @@ async fn a_block_zero_entity_expires_alike_on_a_producer_and_a_follower() {
             "$creator": format!("{owner:#x}"),
             "$owner": format!("{owner:#x}"),
             "$expiresAt": SHORT_EXPIRY,
+            "kind": "str:expiring",
         });
         lines.push_str(&format!("{entity}\n"));
         std::fs::write(&part, lines).unwrap();
@@ -405,6 +410,25 @@ async fn a_block_zero_entity_expires_alike_on_a_producer_and_a_follower() {
         Operation::delete(key),
     ];
     let not_found = Bytes::from(IEntityRegistry::EntityNotFound { entityKey: key }.abi_encode());
+    let query = format!("$key = key({key:#x})");
+    let kind = Ident32::encode("kind").unwrap().into_word();
+    // What one node's reads answer: whether getEntity returns it, how many
+    // entities the query and the count find, and the two views.
+    let reads = async |client: &ArkivClient<_>| {
+        let registry = IEntityRegistry::new(ARKIV_ADDRESS, client.provider());
+        let names = registry.customAttributeNames(key);
+        let type_id = registry.attributeTypeId(key, kind);
+        (
+            !client.get_entity(key).await.is_null(),
+            result_keys(&client.query(&query, 100, None).await).len(),
+            client.entity_count(Some(&query), None).await,
+            names.call().await.expect("customAttributeNames"),
+            type_id.call().await.expect("attributeTypeId"),
+        )
+    };
+    // `kind` is an indexed str: type 8, with the indexed bit 7 set.
+    let live = (true, 1, 1, vec![kind], 0x88);
+    let hidden = (false, 0, 0, Vec::new(), 0);
     // Each create mines one block.
     let mine = || producer_client.execute(vec![Operation::create(0, 0, 100_000, 0, vec![])]);
 
@@ -416,7 +440,7 @@ async fn a_block_zero_entity_expires_alike_on_a_producer_and_a_follower() {
         .wait_for_block(SHORT_EXPIRY - 1, READY)
         .await;
     for (node, client) in nodes {
-        assert!(!client.get_entity(key).await.is_null(), "{node} serves it");
+        assert_eq!(reads(client).await, live, "{node} serves it");
         for op in &writes {
             let simulated = client
                 .simulate_execute("eth_call", vec![op.clone()], owner, None)
@@ -438,8 +462,13 @@ async fn a_block_zero_entity_expires_alike_on_a_producer_and_a_follower() {
     );
     assert_eq!(producer_client.block_number().await, SHORT_EXPIRY);
     // Today's purge does not remove block 0 entities, so that delete met the
-    // stored record, not a purged one.
+    // stored record, not a purged one, and the reads hide a stored record here.
     assert!(producer_reader.debug_entity_exists(key).await);
+    assert_eq!(
+        reads(&producer_reader).await,
+        hidden,
+        "the producer hides it in the expiry block"
+    );
     mine().await;
     follower.restart();
     follower.wait_ready(&follower_client, READY).await;
@@ -455,7 +484,7 @@ async fn a_block_zero_entity_expires_alike_on_a_producer_and_a_follower() {
         );
     }
     for (node, client) in nodes {
-        assert!(client.get_entity(key).await.is_null(), "{node} hides it");
+        assert_eq!(reads(client).await, hidden, "{node} hides it");
         assert!(client.debug_entity_exists(key).await, "{node} stores it");
         for op in &writes {
             for from in [owner, stranger] {

@@ -1683,17 +1683,109 @@ async fn unauthorized_ops_and_batch_atomicity_over_a_live_node() {
     );
 }
 
-/// A lapsed BTL hides an entity from every read *without* an explicit `expire`
-/// op: the index still carries it until someone prunes it, so the RPC layer
-/// applies the expiry rule itself.
+/// Every read sees an entity until the block before its expiry block, and none
+/// does in that block, though its record is still stored: `arkiv_getEntity`,
+/// `arkiv_query` (a page, and a count only), `arkiv_getEntityCount` (with a
+/// query and without) and the two views.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn lapsed_btl_hides_an_entity_from_reads() {
-    let (_node, client, caller) = spawn_dev(DEV_KEY_0).await;
-
-    // A TTL long enough to outlive the liveness check below, yet short enough
-    // that the expiry block arrives in ~15s at 250ms blocks.
+async fn reads_hide_an_entity_from_its_expiry_block_on() {
+    let (_node, client, caller) = spawn_dev_mining_on_demand(DEV_KEY_0).await;
+    // The purge removes at most `MAX_PURGE_KEYS` entities a block, so with one
+    // more sharing an expiry block, at least one is still stored in that block.
+    let entity_count = u64::try_from(MAX_PURGE_KEYS).unwrap() + 1;
     client
-        .execute(vec![create_op(60, Bytes::from_static(b"ttl"), vec![])])
+        .execute(
+            (0..entity_count)
+                .map(|_| create_op(SHORT_LIFETIME, Bytes::new(), attrs(1, "red")))
+                .collect(),
+        )
+        .await;
+    let keys: Vec<_> = (0..entity_count)
+        .map(|nonce| {
+            B256::from(derive_entity_address(
+                DEV_CHAIN_ID,
+                &caller.into_array(),
+                EntityCreationNonce::new(nonce),
+                0,
+            ))
+        })
+        .collect();
+    let expires_at = hex_quantity(&client.get_entity(keys[0]).await["expiresAt"]);
+    let query = "rank = u256(1)";
+    // Whether getEntity returns `key`; how many entities the query finds, as a
+    // page and as a count only; and the count with that query and without one.
+    let reads = async |key: B256| {
+        let count_only = client
+            .query_raw(query, serde_json::json!({ "select": { "count": true } }))
+            .await
+            .expect("count only");
+        (
+            !client.get_entity(key).await.is_null(),
+            u64::try_from(result_keys(&client.query(query, 100, None).await).len()).unwrap(),
+            hex_quantity(&count_only["count"]),
+            client.entity_count(Some(query), None).await,
+            client.entity_count(None, None).await,
+        )
+    };
+    let word = |name: &str| Ident32::encode(name).unwrap().into_word();
+    let registry = IEntityRegistry::new(ARKIV_ADDRESS, client.provider());
+    // The two views: the entity's attribute names, and the type of its `rank`.
+    let views = async |key: B256| {
+        let names = registry.customAttributeNames(key);
+        let rank = registry.attributeTypeId(key, word("rank"));
+        (
+            names.call().await.expect("customAttributeNames"),
+            rank.call().await.expect("attributeTypeId"),
+        )
+    };
+    // `rank` is an indexed u256: type 4, with the indexed bit 7 set.
+    let live = (
+        ["contentType", "payload", "rank", "team"]
+            .map(word)
+            .to_vec(),
+        0x84,
+    );
+    let hidden = (Vec::new(), 0);
+
+    // The block before the expiry block: every read sees them all.
+    while client.block_number().await < expires_at - 1 {
+        mine_block(&client).await;
+    }
+    assert_eq!(records_left(&client, &keys).await, keys.len(), "all stored");
+    assert_eq!(
+        reads(keys[0]).await,
+        (true, entity_count, entity_count, entity_count, entity_count),
+        "the reads see them"
+    );
+    assert_eq!(views(keys[0]).await, live, "and the views");
+
+    // The expiry block: no read sees any of them, the stored one included.
+    mine_block(&client).await;
+    assert_eq!(client.block_number().await, expires_at);
+    let mut stored = None;
+    for key in &keys {
+        if client.debug_entity_exists(*key).await {
+            stored = Some(*key);
+            break;
+        }
+    }
+    let key = stored.expect("the purge leaves at least one record in the expiry block");
+    assert_eq!(reads(key).await, (false, 0, 0, 0, 0), "the reads hide it");
+    assert_eq!(views(key).await, hidden, "and the views");
+}
+
+/// An extend mined in the block before the expiry block keeps the entity:
+/// `arkiv_getEntity`, `arkiv_query` and `arkiv_getEntityCount` return it at the
+/// old expiry block and until its new expiry block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_extend_in_the_last_live_block_keeps_the_entity() {
+    let (_node, client, caller) = spawn_dev_mining_on_demand(DEV_KEY_0).await;
+    client
+        .execute(vec![create_op(
+            SHORT_LIFETIME,
+            Bytes::new(),
+            attrs(1, "red"),
+        )])
         .await;
     let key = B256::from(derive_entity_address(
         DEV_CHAIN_ID,
@@ -1702,25 +1794,41 @@ async fn lapsed_btl_hides_an_entity_from_reads() {
         0,
     ));
     let expires_at = hex_quantity(&client.get_entity(key).await["expiresAt"]);
-    assert_eq!(
-        client.entity_count(None, None).await,
-        1,
-        "live before expiry"
-    );
+    let extended = expires_at + SHORT_LIFETIME;
+    let query = "rank = u256(1)";
+    // Whether getEntity, the query and the count find it, and the expiry it reads with.
+    let reads = async || {
+        let entity = client.get_entity(key).await;
+        (
+            (!entity.is_null()).then(|| hex_quantity(&entity["expiresAt"])),
+            result_keys(&client.query(query, 100, None).await).len(),
+            client.entity_count(Some(query), None).await,
+        )
+    };
 
-    // Past the expiry block, with no `expire` op run against it.
-    client
-        .wait_for_block(expires_at, Duration::from_secs(30))
+    // A transaction lands in the block after the tip, so one sent two blocks
+    // before the expiry block is mined in the entity's last live block.
+    while client.block_number().await < expires_at - 2 {
+        mine_block(&client).await;
+    }
+    let receipt = client
+        .execute(vec![Operation::extend_expiry(key, extended, 0)])
         .await;
-    assert!(
-        client.get_entity(key).await.is_null(),
-        "past-BTL entity reads null"
+    assert_eq!(receipt.block_number, Some(expires_at - 1));
+
+    mine_block(&client).await;
+    assert_eq!(client.block_number().await, expires_at);
+    assert_eq!(
+        reads().await,
+        (Some(extended), 1, 1),
+        "at the old expiry block"
     );
-    assert!(
-        !result_keys(&client.query("*", 100, None).await).contains(&format!("{key:#x}")),
-        "past-BTL entity leaves queries",
-    );
-    assert_eq!(client.entity_count(None, None).await, 0, "and the count");
+    while client.block_number().await < extended - 1 {
+        mine_block(&client).await;
+    }
+    assert_eq!(reads().await, (Some(extended), 1, 1), "until the new one");
+    mine_block(&client).await;
+    assert_eq!(reads().await, (None, 0, 0), "and not from then on");
 }
 
 /// The producer's protocol transaction physically removes a short-lived entity;
