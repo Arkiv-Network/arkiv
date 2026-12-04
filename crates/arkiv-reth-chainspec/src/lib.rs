@@ -32,6 +32,7 @@ use alloy_eips::{eip1559::BaseFeeParams, eip7840::BlobParams};
 use alloy_evm::eth::spec::EthExecutorSpec;
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, B256, U256};
+use arkiv_interfaces::purge::PurgeStrategy;
 use arkiv_tokenomics::FeeSchedule;
 use core::fmt::Display;
 use reth_ethereum::chainspec::{
@@ -55,6 +56,8 @@ pub struct ArkivChainSpec {
     /// The genesis file's `config.arkiv.prefilledBlockZeroStateRoot`, if it
     /// has one.
     prefilled_block_zero_state_root: Option<B256>,
+    /// The genesis file's `config.arkiv.purge`, if it has one.
+    purge: Option<PurgeStrategy>,
 }
 
 /// GolemDB owns the model's persisted records and JSON schema.
@@ -68,6 +71,43 @@ struct ArkivConfig {
         deserialize_with = "state_root"
     )]
     prefilled_block_zero_state_root: Option<B256>,
+    // Absent is no purge; `null` is refused, as for every other field here.
+    #[serde(default, deserialize_with = "purge")]
+    purge: Option<PurgeConfig>,
+}
+
+/// `config.arkiv.purge`: the purge strategy by name, with that strategy's own
+/// settings beside the name.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(tag = "strategy", rename_all = "lowercase", deny_unknown_fields)]
+enum PurgeConfig {
+    Basic { work_limit: u64 },
+}
+
+/// Reads the purge setting from an object only. serde alone would also read it
+/// from a list, such as `["basic", 170000]`, and an optional one from `null`.
+fn purge<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<PurgeConfig>, D::Error> {
+    struct Object;
+    impl<'de> serde::de::Visitor<'de> for Object {
+        type Value = PurgeConfig;
+
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("an object naming a purge `strategy`")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<PurgeConfig, A::Error> {
+            PurgeConfig::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(Object).map(Some)
+}
+
+impl From<PurgeConfig> for PurgeStrategy {
+    fn from(config: PurgeConfig) -> Self {
+        match config {
+            PurgeConfig::Basic { work_limit } => Self::Basic { work_limit },
+        }
+    }
 }
 
 /// A state root as the genesis file spells it: `0x` and 64 hex digits.
@@ -121,6 +161,10 @@ impl ArkivChainSpec {
         let prefilled_block_zero_state_root = config
             .as_ref()
             .and_then(|config| config.prefilled_block_zero_state_root);
+        let purge = config
+            .as_ref()
+            .and_then(|config| config.purge)
+            .map(PurgeStrategy::from);
         let golemdb = config
             .map(|config| -> eyre::Result<_> {
                 let pricing = &config.golemdb.metering;
@@ -151,6 +195,7 @@ impl ArkivChainSpec {
             min_base_fee,
             golemdb,
             prefilled_block_zero_state_root,
+            purge,
         })
     }
 
@@ -183,6 +228,12 @@ impl ArkivChainSpec {
     /// `genesis/example.json` in the repository shows the format.
     pub fn golemdb(&self) -> Option<&golemdb_api::Genesis> {
         self.golemdb.as_ref()
+    }
+
+    /// The purge every block runs, from `config.arkiv.purge`. `None` without
+    /// the field: the purge step then removes nothing.
+    pub fn purge(&self) -> Option<PurgeStrategy> {
+        self.purge
     }
 
     /// The genesis file's fingerprint for a prefill: keccak256 of the genesis
@@ -795,6 +846,78 @@ mod tests {
             assert!(
                 error.starts_with("genesis config.arkiv") && error.contains(expected),
                 "{arkiv}: {error}"
+            );
+        }
+    }
+
+    /// A purge setting with one thing changed from a valid one.
+    fn purge_setting(edit: impl FnOnce(&mut Value)) -> Value {
+        let mut purge = json!({ "strategy": "basic", "work_limit": 50_000 });
+        edit(&mut purge);
+        purge
+    }
+
+    /// `config.arkiv.purge` names the purge strategy and gives its settings;
+    /// without it, the chain purges nothing.
+    #[test]
+    fn the_purge_comes_from_config_arkiv() {
+        assert_eq!(with_arkiv(arkiv(|_| {})).unwrap().purge(), None);
+        let mut on = arkiv(|_| {});
+        on["purge"] = purge_setting(|_| {});
+        assert_eq!(
+            with_arkiv(on).unwrap().purge(),
+            Some(PurgeStrategy::Basic { work_limit: 50_000 })
+        );
+    }
+
+    /// A purge setting a node cannot run is refused when the chain is read, so
+    /// the node stops at start-up instead of purging differently from others.
+    #[test]
+    fn a_malformed_purge_setting_is_refused() {
+        let without = |field: &str| {
+            purge_setting(|purge| {
+                purge.as_object_mut().unwrap().remove(field);
+            })
+        };
+        let not_an_object = "expected an object naming a purge `strategy`";
+        for (purge, expected) in [
+            (
+                purge_setting(|purge| purge["strategy"] = json!("sweep")),
+                "unknown variant `sweep`, expected `basic`".to_owned(),
+            ),
+            (without("strategy"), "missing field `strategy`".to_owned()),
+            (
+                without("work_limit"),
+                "missing field `work_limit`".to_owned(),
+            ),
+            (
+                purge_setting(|purge| purge["budget"] = json!(1)),
+                "unknown field `budget`".to_owned(),
+            ),
+            (
+                purge_setting(|purge| purge["work_limit"] = json!(-1)),
+                "invalid value: integer `-1`".to_owned(),
+            ),
+            (
+                purge_setting(|purge| purge["work_limit"] = json!("50000")),
+                "invalid type: string \"50000\"".to_owned(),
+            ),
+            (
+                json!("basic"),
+                format!("invalid type: string \"basic\", {not_an_object}"),
+            ),
+            (json!(null), format!("invalid type: null, {not_an_object}")),
+            (
+                json!(["basic", 50_000]),
+                format!("invalid type: sequence, {not_an_object}"),
+            ),
+        ] {
+            let mut arkiv = arkiv(|_| {});
+            arkiv["purge"] = purge.clone();
+            let error = with_arkiv(arkiv).unwrap_err().to_string();
+            assert!(
+                error.starts_with("genesis config.arkiv") && error.contains(&expected),
+                "{purge}: {error}"
             );
         }
     }
