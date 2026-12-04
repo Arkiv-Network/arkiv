@@ -206,17 +206,16 @@ impl BlockHashReader for ArkivStateProvider {
 
 /// The state root, which on this node is GolemDB's commit digest.
 ///
-/// # Only the empty-block case reaches here
+/// # Never a real block's root
 ///
-/// A block that executed something carries its root out of execution: the
-/// digest the branch reached is sealed by `BlockSeals` and installed by the
-/// payload builder's state-root resolver, before the provider is consulted.
-/// What the resolver cannot answer is a block that sealed nothing — an empty
-/// one, which charges no gas — and it falls back to the provider for those.
+/// Every block this node builds or validates, empty or not, carries the root
+/// its branch sealed: the payload builder's state-root resolver installs it,
+/// and the engine validator checks it, before the provider is consulted. What
+/// reaches here is `eth_simulateV1`, whose blocks never seal, and a build that
+/// failed to seal, whose payload the builder then refuses.
 ///
-/// An empty block changes no state, so the root is the one the store already
-/// committed: the digest at the head commit, which the accounts view is
-/// already pinned to.
+/// The answer is the digest at the head commit, which the accounts view is
+/// already pinned to: the parent's root.
 ///
 /// The updates are empty because there is no trie to update. reth writes them
 /// to its own database, which this node does not keep.

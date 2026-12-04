@@ -472,17 +472,14 @@ pub struct ArkivEvm<DB: Database, I = NoOpInspector> {
     /// Where a finished block is sealed, for the node to adopt. `None` unless
     /// the block is being built or validated: no other execution may seal.
     seals: Option<Arc<BlockSeals>>,
-    /// This block's branch, opened by the first transaction. Every transaction
-    /// in the block runs on it, in order, so each sees the last one's writes.
+    /// This block's branch, opened by the first transaction, or at the end of a
+    /// block that has none. Every transaction in the block runs on it, in
+    /// order, so each sees the last one's writes.
     branch: Option<OwnedBranch>,
     /// Captured once for this execution, including eth_call/estimate probes.
     pricing: Result<BlockPricing, String>,
     /// What an op costs beyond the store's receipts, by the kind of store.
     op_cost: OpCost,
-    /// Whether any charged transaction ran. A speculative execution —
-    /// `eth_call`, `eth_estimateGas` — never produces a block, so its branch
-    /// is discarded rather than sealed.
-    charged: core::cell::Cell<bool>,
     /// `(signer, nonce)` of each charged transaction, in order — the half of
     /// [`ExecutionKey`] only the EVM sees.
     ///
@@ -507,7 +504,6 @@ impl<DB: Database, I> ArkivEvm<DB, I> {
             branch: None,
             pricing,
             op_cost,
-            charged: core::cell::Cell::new(false),
             executed: core::cell::RefCell::new(Vec::new()),
         }
     }
@@ -533,6 +529,31 @@ impl<DB: Database, I> ArkivEvm<DB, I> {
         }
         Ok(self.branch.insert(branch).id())
     }
+
+    /// Close the block's Arkiv execution once its transactions are done: open
+    /// the branch if no transaction did, run the purge step on it, and hand it
+    /// over for sealing.
+    fn end_block(&mut self, height: u64) -> Result<OwnedBranch, EVMError<DB::Error>> {
+        let base = self
+            .pricing
+            .as_ref()
+            .map_err(|e| EVMError::Custom(e.clone()))?
+            .commit_id;
+        let branch = self.branch(base)?;
+        purge_step(height, branch);
+        self.branch
+            .take()
+            .ok_or_else(|| EVMError::Custom("the block's branch is not open".into()))
+    }
+}
+
+/// Removing expired entities from the block's state. Runs once in every block
+/// this node builds or validates, with or without transactions, after the
+/// transactions and before the seal, so the block's state root covers it. It is
+/// not a transaction, so none of its work counts as block gas. It removes
+/// nothing yet.
+fn purge_step(height: u64, branch: BranchId) {
+    tracing::debug!(target: "arkiv::purge", height, branch_id = branch.0, removed = 0, "purge step ran");
 }
 
 /// The block's price list, read once at its base and kept for its whole life.
@@ -657,7 +678,6 @@ where
         // unanswered. One refused here is skipped by the builder, so it is not
         // in the block either.
         if fees.charge {
-            self.charged.set(true);
             self.executed.borrow_mut().push(sender);
         }
         Ok(result)
@@ -686,22 +706,31 @@ where
         self.inner.components_mut()
     }
 
-    /// Block execution is over. Seal the branch as a candidate at this height
-    /// if a real block ran on it and this EVM may seal; otherwise it is
-    /// dropped, and discarded.
+    /// Block execution is over. If this EVM may seal, which only a block being
+    /// built or validated may, run the purge step and seal the branch as a
+    /// candidate at this height, with or without transactions. Otherwise the
+    /// branch is dropped, and discarded.
     ///
     /// Sealing computes the roots and writes nothing, so reth can execute this
     /// block again — to validate what it just built — and get the same answer.
-    /// Only adoption commits.
-    fn finish(self) -> (DB, EvmEnv<SpecId, BlockEnv>) {
+    /// Only adoption commits. A block that fails to seal has no root, even if
+    /// another execution with the same transactions sealed one, and is refused
+    /// by the builder and the validator alike.
+    fn finish(mut self) -> (DB, EvmEnv<SpecId, BlockEnv>) {
         let height = self.inner.block().number.saturating_to::<u64>();
-        if self.charged.get()
-            && let Some(seals) = self.seals
-            && let Some(branch) = self.branch
-        {
-            let key = ExecutionKey::new(height, self.executed.into_inner());
-            if let Err(error) = seals.seal(key, branch) {
-                tracing::error!(target: "arkiv::executor", ?error, height, "failed to seal the block's Arkiv state");
+        if let Some(seals) = self.seals.take() {
+            let ended = self.end_block(height);
+            let key = ExecutionKey::new(height, core::mem::take(self.executed.get_mut()));
+            match ended {
+                Ok(branch) => {
+                    if let Err(error) = seals.seal(key, branch) {
+                        tracing::error!(target: "arkiv::executor", ?error, height, "failed to seal the block's Arkiv state");
+                    }
+                }
+                Err(error) => {
+                    seals.failed(&key);
+                    tracing::error!(target: "arkiv::executor", ?error, height, "failed to end the block's Arkiv state; it is not sealed");
+                }
             }
         }
         self.inner.finish()
@@ -2479,6 +2508,99 @@ mod tests {
         evm.finish();
 
         assert_eq!(store.discard(branch), Err(StoreError::HandleInvalid));
+    }
+
+    /// The purge step runs in every block, so a block with no transactions
+    /// seals like any other, under the key of an empty block.
+    #[test]
+    fn a_block_with_no_transactions_is_sealed() {
+        let store = host_store(1);
+        let seals = Arc::new(BlockSeals::default());
+
+        sealing_evm(&store, &seals).finish();
+
+        assert!(
+            seals.root_of(&ExecutionKey::new(1, vec![])).is_some(),
+            "an empty block left no seal"
+        );
+    }
+
+    /// An empty block whose base is no longer the store head is not sealed,
+    /// just as a transaction there is refused: its prices and its state would
+    /// come from different commits.
+    #[test]
+    fn an_empty_block_whose_base_moved_is_not_sealed() {
+        use arkiv_interfaces::store::Store;
+
+        let store = host_store(1);
+        let seals = Arc::new(BlockSeals::default());
+        let evm = sealing_evm(&store, &seals);
+        // Another block commits while this one executes.
+        store
+            .commit_tagged(store.begin(None).expect("begin"), [1; 32])
+            .expect("move the head");
+
+        evm.finish();
+
+        assert!(
+            seals.root_of(&ExecutionKey::new(1, vec![])).is_none(),
+            "sealed over a base that is no longer the head"
+        );
+    }
+
+    /// An execution that fails to end its block leaves no root under its key,
+    /// even one an earlier execution with the same transactions sealed, so its
+    /// block is refused rather than given a root of other contents.
+    #[test]
+    fn a_failed_execution_forgets_an_earlier_seal_under_its_key() {
+        use arkiv_interfaces::store::Store;
+
+        let store = host_store(1);
+        let seals = Arc::new(BlockSeals::default());
+        let key = ExecutionKey::new(1, vec![]);
+        let failing = sealing_evm(&store, &seals);
+        sealing_evm(&store, &seals).finish();
+        assert!(
+            seals.root_of(&key).is_some(),
+            "the first execution left no seal"
+        );
+        // Another block commits, so the second execution cannot end its block.
+        store
+            .commit_tagged(store.begin(None).expect("begin"), [1; 32])
+            .expect("move the head");
+
+        failing.finish();
+
+        assert!(
+            seals.root_of(&key).is_none(),
+            "a failed execution kept the root another one sealed"
+        );
+    }
+
+    /// An EVM for block 1 over `store`, from a config that seals into `seals`,
+    /// as the payload builder's and the engine validator's do.
+    fn sealing_evm(
+        store: &HostStore,
+        seals: &Arc<BlockSeals>,
+    ) -> ArkivEvm<reth_ethereum::evm::revm::database_interface::EmptyDB> {
+        EthEvmConfig::new_with_evm_factory(
+            reth_ethereum::chainspec::MAINNET.clone(),
+            ArkivEvmFactory::new(store.clone(), OpCost::Placeholder),
+        )
+        .with_seals(seals.clone())
+        .executor_factory
+        .evm_factory()
+        .create_evm(
+            Default::default(),
+            EvmEnv {
+                cfg_env: CfgEnv::default(),
+                block_env: BlockEnv {
+                    number: U256::from(1),
+                    basefee: 0,
+                    ..Default::default()
+                },
+            },
+        )
     }
 
     /// An EVM for block 1 over `store`, configured by `cfg_env`.

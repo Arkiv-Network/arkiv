@@ -495,24 +495,24 @@ impl BlockSeals {
     }
 
     /// Seal `branch` as a candidate for the execution `key` describes. A branch
-    /// that fails to seal is discarded.
+    /// that fails to seal is discarded, as [`failed`](Self::failed) describes.
     pub fn seal(&self, key: ExecutionKey, branch: OwnedBranch) -> Result<SealedCommit, ViewError> {
         let started = Instant::now();
         let height = key.height;
         let branch_id = branch.id().0;
         let result: Result<SealedCommit, ViewError> = (|| {
-            let sealed = branch.seal()?;
+            let sealed = branch.seal().inspect_err(|_| self.failed(&key))?;
             self.pending
                 .lock()
                 .expect("the seal registry's lock is never poisoned")
                 .entry(key.height)
                 .or_default()
                 .push((branch, sealed));
-            // Last writer wins. Two executions sharing a key ran the same
-            // transactions over the same height, so a deterministic store gives
-            // them the same root and the overwrite is a no-op in everything that
-            // matters. If it ever is not, the roots disagreed and the chain would
-            // have halted anyway -- see `root_of`.
+            // Last writer wins. Two executions can share a key and still differ,
+            // by a replaced transaction, another fee recipient or another list in
+            // the purge transaction, and then a lookup can return the other's
+            // root. That takes two different blocks at one height, such as two
+            // builds of one block.
             self.by_execution
                 .lock()
                 .expect("the seal registry's lock is never poisoned")
@@ -530,12 +530,24 @@ impl BlockSeals {
         result
     }
 
+    /// The execution `key` describes ended without a seal. A root an earlier
+    /// execution sealed under the same key is forgotten, so a lookup for this
+    /// one finds none rather than a root of other contents. That earlier
+    /// candidate can still be saved, by its root.
+    pub fn failed(&self, key: &ExecutionKey) {
+        self.by_execution
+            .lock()
+            .expect("the seal registry's lock is never poisoned")
+            .remove(key);
+    }
+
     /// The state root sealed for `key`, if that execution has sealed.
     ///
-    /// `None` means no execution with these contents has sealed at this height.
-    /// Callers treat that as "compute the root the usual way" rather than as a
-    /// failure: a build that never reached `Evm::finish` leaves no seal, and
-    /// `eth_call`-shaped executions never seal at all.
+    /// `None` means no execution with these contents has sealed at this height,
+    /// or the last one failed. Every block built or validated seals, empty ones
+    /// included, so for a finished block `None` means its seal failed, and the
+    /// payload builder and the engine validator refuse it. `eth_call`-shaped
+    /// executions never seal.
     pub fn root_of(&self, key: &ExecutionKey) -> Option<[u8; 32]> {
         self.by_execution
             .lock()
