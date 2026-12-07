@@ -263,23 +263,29 @@ mod tests {
         assert!(stored(&view, 1));
     }
 
-    /// Whether entity 1, which expires at block 1, is still stored once block
-    /// 1 is built with `purge` and saved.
-    fn stored_after_block_one(purge: Option<PurgeStrategy>) -> bool {
+    /// Build block 1 over `store` with `purge`, and save it.
+    fn save_block_one(store: &HostStore, purge: Option<PurgeStrategy>) {
         use alloy_evm::Evm;
-        use arkiv_interfaces::store::{ReadTarget, RecordKey};
         use arkiv_reth_statemanager::{BlockSeals, ExecutionKey};
 
-        let store = store_with([entity(1, 1, 0)]);
         let seals = std::sync::Arc::new(BlockSeals::default());
-        crate::tests::sealing_evm_with(&store, &seals, purge).finish();
+        crate::tests::sealing_evm_with(store, &seals, purge).finish();
         let root = seals
             .root_of(&ExecutionKey::new(1, vec![]))
             .expect("block 1 is sealed");
         seals
-            .adopt(&store, 1, [1; 32], root, &[])
+            .adopt(store, 1, [1; 32], root, &[])
             .expect("adopt")
             .expect("block 1 is saved");
+    }
+
+    /// Whether entity 1, which expires at block 1, is still stored once block
+    /// 1 is built with `purge` and saved.
+    fn stored_after_block_one(purge: Option<PurgeStrategy>) -> bool {
+        use arkiv_interfaces::store::{ReadTarget, RecordKey};
+
+        let store = store_with([entity(1, 1, 0)]);
+        save_block_one(&store, purge);
         store
             .get(
                 ReadTarget::Commit(store.head()),
@@ -304,6 +310,43 @@ mod tests {
             work_limit: purge_cost(0),
         };
         assert!(!stored_after_block_one(Some(creation_order)));
+    }
+
+    /// A saved block's purge goes into the node's metrics: what it removed,
+    /// the work it used, and the expired entities left after it.
+    #[test]
+    fn a_saved_block_records_its_purge_in_metrics() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        // Two expired entities and work for one, so one is left.
+        let store = store_with([entity(1, 1, 0), entity(2, 1, 0)]);
+        let creation_order = PurgeStrategy::CreationOrder {
+            work_limit: purge_cost(0),
+        };
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+
+        metrics::with_local_recorder(&recorder, || {
+            save_block_one(&store, Some(creation_order));
+        });
+
+        let recorded: std::collections::HashMap<String, DebugValue> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .map(|(key, _, _, value)| (key.key().name().to_owned(), value))
+            .collect();
+        assert_eq!(
+            recorded,
+            [
+                ("arkiv_purge_removed_total", DebugValue::Counter(1)),
+                ("arkiv_purge_work_total", DebugValue::Counter(purge_cost(0))),
+                ("arkiv_purge_expired_left", DebugValue::Gauge(1.0.into())),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect()
+        );
     }
 
     /// `creation_order` lists each entity expired at the height once, in the

@@ -83,6 +83,10 @@ jsonrpsee = { version = "0.26", features = ["server"] }
 clap = { version = "4", features = ["derive", "env"] }
 eyre = "0.6"
 tracing = "0.1"
+# Node metrics, recorded into the Prometheus exporter reth installs at start.
+metrics = "0.24"
+# A recorder for tests, to read metrics back.
+metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
 turso = { version = "=0.7.2", default-features = false }
 
 # alloy primitives used by the Arkiv protocol crates.

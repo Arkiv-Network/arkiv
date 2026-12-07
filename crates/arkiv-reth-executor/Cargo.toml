@@ -29,6 +29,9 @@ eyre.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# Read back the metrics a saved block records.
+metrics.workspace = true
+metrics-util.workspace = true
 arkiv-golemdb-state.workspace = true
 # In-memory GolemDB, the store the node runs on, for the executor's tests.
 arkiv-golemdb.workspace = true
