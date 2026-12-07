@@ -58,6 +58,8 @@ use tracing::{debug, info, warn};
 /// executor in place of reth's EVM.
 #[derive(Debug, Clone)]
 pub struct ArkivNode {
+    eez_patch_stage: Option<Arc<arkiv_reth_executor::EezPatchStage>>,
+    eez: Option<arkiv_reth_chainspec::EezProfile>,
     store: HostStore,
     seals: Arc<BlockSeals>,
     op_cost: OpCost,
@@ -78,7 +80,19 @@ impl ArkivNode {
             seals,
             op_cost,
             max_rpc_requests,
+            eez_patch_stage: None,
+            eez: None,
         }
+    }
+
+    pub fn with_eez_patch_stage(
+        mut self,
+        profile: Option<arkiv_reth_chainspec::EezProfile>,
+        stage: Option<Arc<arkiv_reth_executor::EezPatchStage>>,
+    ) -> Self {
+        self.eez = profile;
+        self.eez_patch_stage = stage;
+        self
     }
 }
 
@@ -143,11 +157,13 @@ where
 
     fn components_builder(&self) -> Self::ComponentsBuilder {
         EthereumNode::components()
-            .executor(ArkivExecutorBuilder::new(self.store.clone(), self.op_cost))
-            .payload(ArkivPayloadServiceBuilder::new(
-                self.store.clone(),
-                self.seals.clone(),
-            ))
+            .executor(
+                ArkivExecutorBuilder::new(self.store.clone(), self.op_cost).with_eez(self.eez),
+            )
+            .payload(
+                ArkivPayloadServiceBuilder::new(self.store.clone(), self.seals.clone())
+                    .with_eez_patch_stage(self.eez_patch_stage.clone()),
+            )
     }
 
     /// Spelt out rather than `EthereumAddOns::default()`: the default pins the

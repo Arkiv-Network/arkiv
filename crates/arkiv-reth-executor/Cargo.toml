@@ -23,6 +23,9 @@ arkiv-tokenomics.workspace = true
 
 reth-ethereum = { workspace = true, features = ["evm", "node"] }
 alloy-evm.workspace = true
+alloy-consensus.workspace = true
+alloy-eips.workspace = true
+arkiv-reth-chainspec.workspace = true
 alloy-primitives.workspace = true
 alloy-sol-types.workspace = true
 eyre.workspace = true

@@ -11,10 +11,11 @@ use alloy_rlp::Encodable;
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{SolCall, SolEvent};
 use arkiv_bindings::{
-    IEntityRegistry, MAX_PURGE_KEYS, PURGE_CALLER, PURGE_GAS_LIMIT, protocol::purgeExpiredCall,
+    IEntityRegistry, MAX_PURGE_KEYS, PURGE_CALLER, PURGE_GAS_LIMIT,
+    protocol::{deliverEezPatchCall, purgeExpiredCall},
 };
 use arkiv_interfaces::store::Store;
-use arkiv_reth_executor::{ARKIV_ADDRESS, WithSeals};
+use arkiv_reth_executor::{ARKIV_ADDRESS, EezPatchStage, WithSeals};
 use arkiv_reth_rpc::store_reads;
 use arkiv_reth_statemanager::{
     BlockSeals, ExecutionKey, HostStore, SegmentWrite, segments::rows_for_block,
@@ -23,7 +24,7 @@ use chain_pruning_map::{ChainPruningMap, PruningEntry};
 use futures_util::StreamExt;
 use reth_basic_payload_builder::{
     BasicPayloadJobGenerator, BasicPayloadJobGeneratorConfig, BuildArguments, BuildOutcome,
-    PayloadBuilder,
+    MissingPayloadBehaviour, PayloadBuilder,
 };
 use reth_ethereum::{
     EthPrimitives, TransactionSigned,
@@ -105,6 +106,7 @@ fn arkiv_state_root_resolver(seals: Arc<BlockSeals>) -> PayloadStateRootResolver
 
 #[derive(Debug, Clone)]
 pub struct ArkivPayloadServiceBuilder {
+    eez_patch_stage: Option<Arc<EezPatchStage>>,
     store: HostStore,
     seals: Arc<BlockSeals>,
 }
@@ -113,7 +115,16 @@ impl ArkivPayloadServiceBuilder {
     /// The payload service over the store Arkiv's state lives in, adopting a
     /// sealed candidate as each block becomes canonical.
     pub const fn new(store: HostStore, seals: Arc<BlockSeals>) -> Self {
-        Self { store, seals }
+        Self {
+            store,
+            seals,
+            eez_patch_stage: None,
+        }
+    }
+
+    pub fn with_eez_patch_stage(mut self, stage: Option<Arc<EezPatchStage>>) -> Self {
+        self.eez_patch_stage = stage;
+        self
     }
 }
 
@@ -154,6 +165,7 @@ where
             // A built block's root is looked up from its seal.
             evm: evm.with_seals(self.seals.clone()),
             chain_id: ctx.chain_spec().chain().id(),
+            eez_patch_stage: self.eez_patch_stage.clone(),
             pruning_map: pruning_map.clone(),
             store: self.store.clone(),
             seals: self.seals.clone(),
@@ -474,6 +486,7 @@ pub struct ArkivPayloadBuilder<Pool, Client, Evm> {
     evm: Evm,
     config: EthereumBuilderConfig,
     chain_id: u64,
+    eez_patch_stage: Option<Arc<EezPatchStage>>,
     pruning_map: ChainPruningMap,
     store: HostStore,
     seals: Arc<BlockSeals>,
@@ -499,6 +512,17 @@ where
         reth_payload_builder_primitives::PayloadBuilderError,
     > {
         self.build_block(args, Contents::PurgeAndPool)
+    }
+
+    fn on_missing_payload(
+        &self,
+        _args: BuildArguments<Self::Attributes, Self::BuiltPayload>,
+    ) -> MissingPayloadBehaviour<Self::BuiltPayload> {
+        if self.eez_patch_stage.is_some() {
+            MissingPayloadBehaviour::AwaitInProgress
+        } else {
+            MissingPayloadBehaviour::RaceEmptyPayload
+        }
     }
 
     /// The fallback reth races against an unfinished build when a payload is
@@ -595,18 +619,40 @@ where
         let protocol_tx = phase.elapsed();
         let purge_prepare = purge_started.elapsed();
         let phase = Instant::now();
+        let system = self
+            .eez_patch_stage
+            .as_deref()
+            .map(EezPatchStage::current)
+            .transpose()
+            .map_err(reth_payload_builder_primitives::PayloadBuilderError::other)?
+            .flatten()
+            .filter(|call| {
+                call.parent == parent && call.timestamp == args.config.attributes.timestamp
+            })
+            .map(|call| forced_transaction(call.transaction, block))
+            .transpose()
+            .map_err(|error| {
+                reth_payload_builder_primitives::PayloadBuilderError::Other(
+                    error.to_string().into(),
+                )
+            })?;
         let result = default_ethereum_payload(
             self.evm.clone(),
             self.client.clone(),
             self.pool.clone(),
             self.config.clone(),
             args,
-            |attrs| match contents {
-                Contents::PurgeAndPool => Box::new(PrependBest::new(
-                    purge,
-                    self.pool.best_transactions_with_attributes(attrs),
-                )),
-                Contents::PurgeOnly => Box::new(PrependBest::new(purge, std::iter::empty())),
+            |attrs| {
+                if system.is_none() && matches!(contents, Contents::PurgeAndPool) {
+                    Box::new(PrependBest::new(
+                        purge,
+                        system,
+                        self.pool.best_transactions_with_attributes(attrs),
+                        self.eez_patch_stage.is_some(),
+                    ))
+                } else {
+                    Box::new(PrependBest::new(purge, system, std::iter::empty(), false))
+                }
             },
         );
         let execution_assembly = phase.elapsed();
@@ -694,31 +740,46 @@ fn protocol_transaction(
     let signature = signer
         .sign_transaction_sync(&mut tx)
         .expect("sign protocol transaction");
-    let signed: TransactionSigned = TxEnvelope::Eip1559(tx.into_signed(signature)).into();
+    forced_transaction(TxEnvelope::Eip1559(tx.into_signed(signature)), block)
+        .expect("recover protocol purge")
+}
+
+fn forced_transaction(
+    envelope: TxEnvelope,
+    block: u64,
+) -> eyre::Result<Arc<ValidPoolTransaction<EthPooledTransaction>>> {
+    let signed: TransactionSigned = envelope.into();
     let encoded_length = signed.length();
-    let recovered = signed
-        .try_into_recovered()
-        .expect("recover protocol transaction");
+    let recovered = signed.try_into_recovered()?;
     let pooled = EthPooledTransaction::new(recovered, encoded_length);
-    Arc::new(ValidPoolTransaction {
+    Ok(Arc::new(ValidPoolTransaction {
         transaction_id: reth_ethereum::pool::identifier::TransactionId::new(0u64.into(), block),
         transaction: pooled,
         propagate: false,
         timestamp: Instant::now(),
         origin: TransactionOrigin::Local,
         authority_ids: None,
-    })
+    }))
 }
 
 struct PrependBest<I> {
     first: Option<Arc<ValidPoolTransaction<EthPooledTransaction>>>,
+    system: Option<Arc<ValidPoolTransaction<EthPooledTransaction>>>,
     rest: I,
+    filter_system: bool,
 }
 impl<I> PrependBest<I> {
-    fn new(first: Arc<ValidPoolTransaction<EthPooledTransaction>>, rest: I) -> Self {
+    fn new(
+        first: Arc<ValidPoolTransaction<EthPooledTransaction>>,
+        system: Option<Arc<ValidPoolTransaction<EthPooledTransaction>>>,
+        rest: I,
+        filter_system: bool,
+    ) -> Self {
         Self {
             first: Some(first),
+            system,
             rest,
+            filter_system,
         }
     }
 }
@@ -727,7 +788,22 @@ impl<I: Iterator<Item = Arc<ValidPoolTransaction<EthPooledTransaction>>>> Iterat
 {
     type Item = Arc<ValidPoolTransaction<EthPooledTransaction>>;
     fn next(&mut self) -> Option<Self::Item> {
-        self.first.take().or_else(|| self.rest.next())
+        self.first
+            .take()
+            .or_else(|| self.system.take())
+            .or_else(|| {
+                if self.filter_system {
+                    self.rest.find(|tx| {
+                        tx.transaction.to() != Some(ARKIV_ADDRESS)
+                            || !tx
+                                .transaction
+                                .input()
+                                .starts_with(&deliverEezPatchCall::SELECTOR)
+                    })
+                } else {
+                    self.rest.next()
+                }
+            })
     }
 }
 impl<I> BestTransactions for PrependBest<I>

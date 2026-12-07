@@ -1,0 +1,21 @@
+[package]
+name = "arkiv-eez-driver"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+alloy-consensus = { workspace = true, features = ["k256"] }
+alloy-eips.workspace = true
+alloy-primitives.workspace = true
+alloy-network.workspace = true
+alloy-signer-local.workspace = true
+alloy-rpc-types-engine = { workspace = true, features = ["jwt-aws-lc-rs"] }
+alloy-sol-types.workspace = true
+arkiv-bindings.workspace = true
+clap = { workspace = true, features = ["derive"] }
+eyre.workspace = true
+reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

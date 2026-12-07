@@ -11,6 +11,7 @@ license.workspace = true
 # list of `typeId`s instead of a hand-mirrored second one.
 arkiv-interfaces.workspace = true
 alloy-primitives.workspace = true
+alloy-consensus.workspace = true
 alloy-sol-types.workspace = true
 # `#[sol(rpc)]` expands to contract-instance helpers used by arkiv-harness's client.
 alloy-contract.workspace = true

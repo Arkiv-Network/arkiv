@@ -77,6 +77,9 @@
 pub mod arkiv;
 /// ABI op decoding: `execute(Operation[])` calldata → the spec's `Op`s.
 pub mod decode;
+mod eez_patch;
+mod eez_patch_stage;
+pub use eez_patch_stage::{EezPatchStage, StageError};
 /// Revert-payload encoding: `RevertReason` / `DecodeError` → Solidity error data.
 pub mod revert;
 
@@ -91,7 +94,14 @@ use alloy_evm::{
 };
 use alloy_primitives::{Address, B256, Bytes, Log, TxKind, U256};
 use alloy_sol_types::{SolCall, SolError, SolEvent};
-use arkiv_bindings::{IEntityRegistry, protocol::purgeExpiredCall};
+use arkiv_bindings::{
+    IEntityRegistry,
+    protocol::{
+        EEZ_MAX_CALL_DATA, EEZ_SYSTEM_GAS_LIMIT, EezAction, EezCall, EezFunding,
+        deliverEezPatchCall, purgeExpiredCall,
+    },
+};
+use arkiv_reth_chainspec::EezProfile;
 use reth_ethereum::{
     EthPrimitives,
     chainspec::{EthereumHardforks, Hardforks},
@@ -467,6 +477,9 @@ impl FeeChecks {
 /// never invoked.
 pub struct ArkivEvm<DB: Database, I = NoOpInspector> {
     inner: EthEvm<DB, I, PrecompilesMap>,
+    eez: Option<EezProfile>,
+    delivered_eez: bool,
+    began_with_purge: bool,
     /// Where Arkiv's own state lives. One erased handle, cloned per EVM.
     store: HostStore,
     /// Where a finished block is sealed, for the node to adopt. `None` unless
@@ -496,12 +509,16 @@ impl<DB: Database, I> ArkivEvm<DB, I> {
         seals: Option<Arc<BlockSeals>>,
         pricing: Result<BlockPricing, String>,
         op_cost: OpCost,
+        eez: Option<EezProfile>,
     ) -> Self {
         Self {
             inner,
             store,
             seals,
             branch: None,
+            eez,
+            delivered_eez: false,
+            began_with_purge: false,
             pricing,
             op_cost,
             executed: core::cell::RefCell::new(Vec::new()),
@@ -618,6 +635,12 @@ where
         &mut self,
         tx: TxEnv,
     ) -> Result<ResultAndState<HaltReason>, EVMError<DB::Error>> {
+        if self.delivered_eez {
+            self.branch.take();
+            return Err(EVMError::Custom(
+                "transactions cannot follow an EEZ delivery".into(),
+            ));
+        }
         let pricing = self
             .pricing
             .as_ref()
@@ -647,7 +670,6 @@ where
         let sender = (tx.caller.into_array(), tx.nonce);
         let store = self.store.clone();
         let branch = self.branch(base)?;
-        let db = self.inner.db_mut();
         let store = &store;
         let has_purge_selector = tx.kind == TxKind::Call(ARKIV_ADDRESS)
             && tx.data.starts_with(&purgeExpiredCall::SELECTOR);
@@ -655,30 +677,81 @@ where
         if has_purge_selector && !is_protocol_purge {
             return Err(invalid_transaction("purgeExpired is protocol-only"));
         }
-        let checks = (!is_protocol_purge).then_some(SenderChecks {
-            nonce: nonce_check,
-            fees: fee_checks,
-        });
-        let op_cost = self.op_cost;
-        let result = arkiv_transact(
-            store,
-            branch,
-            &schedule,
-            op_cost,
-            db,
-            block_number,
-            chain_id,
-            fees,
-            checks,
-            tx,
-        )?;
+        let result = if let Some(profile) = self.eez.filter(|_| {
+            tx.kind == TxKind::Call(ARKIV_ADDRESS)
+                && tx.data.starts_with(&deliverEezPatchCall::SELECTOR)
+        }) {
+            let input = authorized_system_patch(profile, &tx, block_number, chain_id)
+                .ok_or_else(|| invalid_transaction("EEZ system patch is not authorized"))?;
+            if self.inner.block().timestamp != U256::from(input.timestamp)
+                || store
+                    .commit_by_tag(input.parent.0)
+                    .map_err(state_fault("read EEZ parent"))?
+                    != Some(base)
+                || !fees.charge
+                || !self.began_with_purge
+                || self.executed.borrow().len() != 1
+            {
+                return Err(invalid_transaction(
+                    "EEZ system patch does not follow the parent and purge",
+                ));
+            }
+            let call = EezCall::decode(&input.callData)
+                .filter(|call| call.source_chain_id == profile.source_chain_id.get())
+                .ok_or_else(|| invalid_transaction("invalid EEZ call"))?;
+            let result = arkiv_eez_transact(
+                store,
+                branch,
+                &schedule,
+                self.op_cost,
+                self.inner.db_mut(),
+                block_number,
+                chain_id,
+                &fees,
+                &tx,
+                call,
+            );
+            match result {
+                Ok(result) => {
+                    self.delivered_eez = true;
+                    result
+                }
+                Err(error) => {
+                    self.branch.take();
+                    return Err(EVMError::Custom(format!(
+                        "EEZ block execution failed: {error}"
+                    )));
+                }
+            }
+        } else {
+            let checks = (!is_protocol_purge).then_some(SenderChecks {
+                nonce: nonce_check,
+                fees: fee_checks,
+            });
+            arkiv_transact(
+                store,
+                branch,
+                &schedule,
+                self.op_cost,
+                self.inner.db_mut(),
+                block_number,
+                chain_id,
+                fees,
+                checks,
+                tx,
+            )?
+        };
         // Only charged transactions, in arrival order, and only once executed:
         // this is the list reth will hand back as the block's transactions, so
         // the two have to agree exactly or the built header's root goes
         // unanswered. One refused here is skipped by the builder, so it is not
         // in the block either.
         if fees.charge {
-            self.executed.borrow_mut().push(sender);
+            let executed = self.executed.get_mut();
+            if executed.is_empty() {
+                self.began_with_purge = is_protocol_purge;
+            }
+            executed.push(sender);
         }
         Ok(result)
     }
@@ -735,6 +808,32 @@ where
         }
         self.inner.finish()
     }
+}
+
+fn authorized_system_patch(
+    profile: EezProfile,
+    tx: &TxEnv,
+    number: u64,
+    chain_id: u64,
+) -> Option<deliverEezPatchCall> {
+    if tx.tx_type != 2
+        || tx.nonce != number
+        || tx.chain_id != Some(chain_id)
+        || tx.gas_limit != EEZ_SYSTEM_GAS_LIMIT
+        || tx.gas_price != u128::MAX
+        || tx.gas_priority_fee != Some(0)
+        || !tx.value.is_zero()
+        || !tx.access_list.is_empty()
+        || !tx.blob_hashes.is_empty()
+        || !tx.authorization_list.is_empty()
+    {
+        return None;
+    }
+    if tx.caller != profile.proposer || tx.data.len() > EEZ_MAX_CALL_DATA {
+        return None;
+    }
+    let call = deliverEezPatchCall::abi_decode_validate(&tx.data).ok()?;
+    (call.abi_encode().as_slice() == tx.data.as_ref()).then_some(call)
 }
 
 fn is_protocol_purge(tx: &TxEnv, block_number: u64, chain_id: u64) -> bool {
@@ -1239,6 +1338,114 @@ fn arkiv_entity_transact<DB: Database>(
     Ok(ResultAndState::new(result, evm_state))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn arkiv_eez_transact<DB: Database>(
+    store: &HostStore,
+    branch: BranchId,
+    schedule: &FeeSchedule,
+    costs: OpCost,
+    db: &mut DB,
+    block_number: u64,
+    chain_id: u64,
+    fees: &FeeEnv,
+    tx: &TxEnv,
+    call: EezCall,
+) -> Result<ResultAndState<HaltReason>, EVMError<DB::Error>> {
+    let mut view = host_manager(store, branch, db, parent_ref(block_number))
+        .map_err(state_fault("open EEZ state view"))?;
+    let env = ExecEnv {
+        caller: tx.caller.into_array(),
+        block_number,
+        gas_supplied: tx.gas_limit,
+        tx_gas: tx_gas(&tx.data),
+        floor_gas: floor_gas(&tx.data),
+        golemdb_cost_before: 0,
+        chain_id,
+        max_lifetime: schedule.max_lifetime,
+        keep_writes: true,
+    };
+    let (gas, effect) = ArkivExecutor::with_cost(costs, *schedule)
+        .apply_eez(&env, &mut view, call)
+        .map_err(|error| EVMError::Custom(error.to_string()))?
+        .map_err(|reason| EVMError::Custom(format!("EEZ system operation reverted: {reason:?}")))?;
+    let gas_used = gas
+        .total()
+        .ok_or_else(|| EVMError::Custom("EEZ gas does not fit u64".into()))?;
+    let charge = u128::from(gas_used) * u128::from(fees.base_fee);
+    let owner = effect.previous_owner.unwrap_or(effect.owner);
+    let funding = match call.action {
+        EezAction::Transfer { .. } => EezFunding::Owner,
+        EezAction::Patch { funding, .. } => funding,
+    };
+    let cap = match funding {
+        EezFunding::Owner => None,
+        EezFunding::Reserve(cap) => Some(cap),
+        EezFunding::Refill(refill) => Some(refill.cap()),
+    };
+    let payer = if let Some(cap) = cap {
+        if charge > cap.get() {
+            return Err(EVMError::Custom("EEZ patch fee exceeds cap".into()));
+        }
+        arkiv_bindings::protocol::eez_fee_reserve(call.source_chain_id, call.source_contract)
+            .into_array()
+    } else {
+        owner
+    };
+    let strict_fees = FeeEnv {
+        solvency_checked: true,
+        ..*fees
+    };
+    let refill = if let EezFunding::Refill(refill) = funding {
+        let amount = refill.amount();
+        let inventory = arkiv_bindings::protocol::eez_refill_inventory(
+            call.source_chain_id,
+            call.source_contract,
+        );
+        debit(
+            &mut view,
+            &strict_fees,
+            inventory.into_array(),
+            U256::from(amount.get()),
+            "debit EEZ refill inventory",
+        )?;
+        amount.get()
+    } else {
+        0
+    };
+    match charge.cmp(&refill) {
+        core::cmp::Ordering::Greater => debit(
+            &mut view,
+            &strict_fees,
+            payer,
+            U256::from(charge - refill),
+            "debit EEZ payer",
+        )?,
+        core::cmp::Ordering::Less => {
+            let balance = view
+                .get_balance(payer, ReadMode::ViewWithOverlay)
+                .map_err(state_fault("read EEZ fee reserve"))?;
+            let balance = balance
+                .checked_add(as_balance(U256::from(refill - charge)))
+                .ok_or_else(|| EVMError::Custom("EEZ fee reserve overflow".into()))?;
+            view.set_balance(payer, balance)
+                .map_err(state_fault("refill EEZ fee reserve"))?;
+        }
+        core::cmp::Ordering::Equal => {}
+    }
+    credit_pool(&mut view, fees, U256::ZERO, gas.storage_gas)?;
+    StateView::commit(&mut view).map_err(state_fault("commit EEZ transaction"))?;
+    let state = view.finish().map_err(state_fault("close EEZ state view"))?;
+    Ok(ResultAndState::new(
+        ExecutionResult::Success {
+            reason: SuccessReason::Stop,
+            gas: ResultGas::default().with_total_gas_spent(gas_used),
+            logs: vec![entity_operation_log(&effect)],
+            output: Output::Call(Bytes::new()),
+        },
+        state,
+    ))
+}
+
 /// Answer a read-only Arkiv view call on `ARKIV_ADDRESS`.
 ///
 /// Every view has the same shape — decode args, read committed state, ABI-encode
@@ -1547,12 +1754,18 @@ fn entity_operation_log(effect: &OpEffect) -> Log {
 /// of reth's stock EVM context.
 #[derive(Debug, Clone)]
 pub struct ArkivEvmFactory {
+    eez: Option<EezProfile>,
     store: HostStore,
     seals: Option<Arc<BlockSeals>>,
     op_cost: OpCost,
 }
 
 impl ArkivEvmFactory {
+    pub fn with_eez(mut self, eez: Option<EezProfile>) -> Self {
+        self.eez = eez;
+        self
+    }
+
     /// Build a factory over the store Arkiv's state lives in. `op_cost` is
     /// what an op costs beyond that store's receipts. Its EVMs seal nothing:
     /// see [`WithSeals`].
@@ -1561,6 +1774,7 @@ impl ArkivEvmFactory {
             store,
             seals: None,
             op_cost,
+            eez: None,
         }
     }
 }
@@ -1616,6 +1830,7 @@ impl EvmFactory for ArkivEvmFactory {
             self.seals.clone(),
             BlockPricing::load(&self.store, self.store.head()),
             self.op_cost,
+            self.eez,
         )
     }
 
@@ -1633,6 +1848,7 @@ impl EvmFactory for ArkivEvmFactory {
             self.seals.clone(),
             base.pricing,
             self.op_cost,
+            self.eez,
         )
     }
 }
@@ -1646,15 +1862,25 @@ impl EvmFactory for ArkivEvmFactory {
 /// `ArkivChainSpec` (the minimum-base-fee rule) as well as on reth's `ChainSpec`.
 #[derive(Debug, Clone)]
 pub struct ArkivExecutorBuilder {
+    eez: Option<EezProfile>,
     store: HostStore,
     op_cost: OpCost,
 }
 
 impl ArkivExecutorBuilder {
+    pub fn with_eez(mut self, eez: Option<EezProfile>) -> Self {
+        self.eez = eez;
+        self
+    }
+
     /// Build the executor over the store Arkiv's state lives in, with what an
     /// op costs beyond that store's receipts.
     pub const fn new(store: HostStore, op_cost: OpCost) -> Self {
-        Self { store, op_cost }
+        Self {
+            store,
+            op_cost,
+            eez: None,
+        }
     }
 }
 
@@ -1677,7 +1903,7 @@ where
         );
         Ok(EthEvmConfig::new_with_evm_factory(
             ctx.chain_spec(),
-            ArkivEvmFactory::new(self.store.clone(), self.op_cost),
+            ArkivEvmFactory::new(self.store.clone(), self.op_cost).with_eez(self.eez),
         ))
     }
 }
@@ -1808,6 +2034,177 @@ mod tests {
     const HOST_FUNDS: u128 = 1_000_000_000_000_000_000;
     const HOST_BASE_FEE: u64 = 7;
     const HOST_GAS_PRICE: u128 = 10;
+
+    #[test]
+    fn eez_fee_cap_failure_discards_the_candidate() {
+        assert_eez_fee_failure(
+            EezFunding::Reserve(core::num::NonZeroU128::MIN),
+            "EEZ patch fee exceeds cap",
+        );
+    }
+
+    #[test]
+    fn eez_unfunded_reserve_discards_the_candidate() {
+        assert_eez_fee_failure(EezFunding::Reserve(core::num::NonZeroU128::MAX), "");
+    }
+
+    #[test]
+    fn eez_unfunded_refill_inventory_discards_the_candidate() {
+        assert_eez_fee_failure(
+            EezFunding::Refill(
+                arkiv_bindings::protocol::EezRefill::new(
+                    core::num::NonZeroU128::MAX,
+                    core::num::NonZeroU128::MIN,
+                )
+                .unwrap(),
+            ),
+            "",
+        );
+    }
+
+    fn assert_eez_fee_failure(funding: EezFunding, expected: &str) {
+        use arkiv_interfaces::entity::{Attribute, AttributeValue, CreationFlags, Entity};
+        use arkiv_interfaces::statemanager::EntityUpdates;
+        use arkiv_interfaces::store::Store;
+        use core::num::NonZeroU64;
+        use reth_ethereum::evm::revm::database_interface::EmptyDB;
+
+        let store = host_store(1);
+        let parent = B256::repeat_byte(0x22);
+        let key = B256::repeat_byte(0x23);
+        let profile = EezProfile {
+            proposer: Address::repeat_byte(0x24),
+            source_chain_id: NonZeroU64::new(10200).unwrap(),
+        };
+        let operation = EezCall {
+            key,
+            source_chain_id: 10200,
+            source_contract: Address::repeat_byte(0x25),
+            nonce: 0,
+            action: EezAction::Patch {
+                flag: true,
+                funding,
+            },
+        };
+        let owner = HOST_SENDER.into_array();
+        let seed = store.begin(Some(store.head())).unwrap();
+        let mut view = branch_view(&store, seed);
+        if matches!(funding, EezFunding::Refill(_)) {
+            let reserve = arkiv_bindings::protocol::eez_fee_reserve(
+                operation.source_chain_id,
+                operation.source_contract,
+            );
+            view.set_balance(reserve.into_array(), UserBalance::from_u64(100_000_000))
+                .unwrap();
+        }
+        view.update_entity(EntityUpdates::create(Entity {
+            key: key.0,
+            creator: owner,
+            owner,
+            created_at: 1,
+            updated_at: 1,
+            expires_at: 100,
+            creation_flags: CreationFlags::NONE,
+            attributes: vec![Attribute::unindexed(
+                eez_patch::PATCH_GRANT.to_vec(),
+                AttributeValue::Bytes32(eez_patch::patch_grant(operation, owner, 0)),
+            )],
+        }))
+        .unwrap();
+        let seed = store.commit_tagged(seed, parent.0).unwrap();
+        let mut evm = ArkivEvmFactory::new(store.clone(), OpCost::FromStore)
+            .with_eez(Some(profile))
+            .create_evm(
+                EmptyDB::default(),
+                EvmEnv {
+                    cfg_env: CfgEnv::default(),
+                    block_env: BlockEnv {
+                        number: U256::from(2),
+                        timestamp: U256::from(10),
+                        basefee: HOST_BASE_FEE,
+                        ..Default::default()
+                    },
+                },
+            );
+        let protocol = TxEnv {
+            tx_type: 2,
+            nonce: 2,
+            gas_price: u128::MAX,
+            gas_priority_fee: Some(0),
+            kind: TxKind::Call(ARKIV_ADDRESS),
+            chain_id: Some(1),
+            ..Default::default()
+        };
+        evm.transact(TxEnv {
+            caller: arkiv_bindings::PURGE_CALLER,
+            gas_limit: arkiv_bindings::PURGE_GAS_LIMIT,
+            data: purgeExpiredCall {
+                entityKeys: Vec::new(),
+            }
+            .abi_encode()
+            .into(),
+            ..protocol.clone()
+        })
+        .unwrap();
+        let payload = deliverEezPatchCall {
+            parent,
+            timestamp: 10,
+            callData: operation.encode(),
+        };
+        let result = evm.transact(TxEnv {
+            caller: profile.proposer,
+            gas_limit: EEZ_SYSTEM_GAS_LIMIT,
+            data: payload.abi_encode().into(),
+            ..protocol
+        });
+        let Err(EVMError::Custom(error)) = result else {
+            panic!("invalid system fee must abort the candidate")
+        };
+        assert!(
+            error.starts_with("EEZ block execution failed:") && error.contains(expected),
+            "{error}"
+        );
+        assert!(evm.branch.is_none());
+        assert_eq!(store.head(), seed);
+    }
+
+    #[test]
+    fn only_the_genesis_proposer_can_deliver_eez_calls() {
+        let profile = EezProfile {
+            proposer: Address::repeat_byte(0x24),
+            source_chain_id: core::num::NonZeroU64::new(10200).unwrap(),
+        };
+        let call = deliverEezPatchCall {
+            parent: B256::repeat_byte(1),
+            timestamp: 10,
+            callData: EezCall {
+                key: B256::repeat_byte(2),
+                source_chain_id: 10200,
+                source_contract: Address::repeat_byte(3),
+                nonce: 0,
+                action: EezAction::Patch {
+                    flag: true,
+                    funding: EezFunding::Owner,
+                },
+            }
+            .encode(),
+        };
+        let mut tx = TxEnv {
+            tx_type: 2,
+            caller: profile.proposer,
+            nonce: 2,
+            gas_price: u128::MAX,
+            gas_priority_fee: Some(0),
+            gas_limit: EEZ_SYSTEM_GAS_LIMIT,
+            kind: TxKind::Call(ARKIV_ADDRESS),
+            chain_id: Some(1),
+            data: call.abi_encode().into(),
+            ..Default::default()
+        };
+        assert!(authorized_system_patch(profile, &tx, 2, 1).is_some());
+        tx.caller = Address::repeat_byte(0x25);
+        assert!(authorized_system_patch(profile, &tx, 2, 1).is_none());
+    }
 
     #[test]
     fn block_pricing_captures_the_schedule_and_rejects_a_stale_base() {

@@ -55,6 +55,26 @@ pub struct ArkivChainSpec {
     /// The genesis file's `config.arkiv.prefilledBlockZeroStateRoot`, if it
     /// has one.
     prefilled_block_zero_state_root: Option<B256>,
+    eez: Option<EezProfile>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EezProfile {
+    pub proposer: Address,
+    pub source_chain_id: core::num::NonZeroU64,
+}
+
+impl EezProfile {
+    const GENESIS_TAG: [u8; 4] = *b"AEZ\x01";
+
+    pub fn genesis_commitment(self) -> B256 {
+        let mut bytes = [0; 32];
+        bytes[..4].copy_from_slice(&Self::GENESIS_TAG);
+        bytes[4..12].copy_from_slice(&self.source_chain_id.get().to_be_bytes());
+        bytes[12..].copy_from_slice(self.proposer.as_slice());
+        B256::from(bytes)
+    }
 }
 
 /// GolemDB owns the model's persisted records and JSON schema.
@@ -68,6 +88,7 @@ struct ArkivConfig {
         deserialize_with = "state_root"
     )]
     prefilled_block_zero_state_root: Option<B256>,
+    eez: Option<EezProfile>,
 }
 
 /// A state root as the genesis file spells it: `0x` and 64 hex digits.
@@ -121,6 +142,23 @@ impl ArkivChainSpec {
         let prefilled_block_zero_state_root = config
             .as_ref()
             .and_then(|config| config.prefilled_block_zero_state_root);
+        let eez = config.as_ref().and_then(|config| config.eez);
+        let extra_data = inner.genesis().extra_data.as_ref();
+        if let Some(profile) = eez {
+            eyre::ensure!(
+                !profile.proposer.is_zero(),
+                "genesis config.arkiv.eez.proposer is zero"
+            );
+            eyre::ensure!(
+                extra_data == profile.genesis_commitment().as_slice(),
+                "genesis extraData does not commit to config.arkiv.eez"
+            );
+        } else {
+            eyre::ensure!(
+                extra_data.len() != 32 || !extra_data.starts_with(&EezProfile::GENESIS_TAG),
+                "genesis extraData requires config.arkiv.eez"
+            );
+        }
         let golemdb = config
             .map(|config| -> eyre::Result<_> {
                 let pricing = &config.golemdb.metering;
@@ -151,7 +189,12 @@ impl ArkivChainSpec {
             min_base_fee,
             golemdb,
             prefilled_block_zero_state_root,
+            eez,
         })
+    }
+
+    pub const fn eez(&self) -> Option<EezProfile> {
+        self.eez
     }
 
     /// Build from a geth-format genesis, the way `--chain <file>` does.
