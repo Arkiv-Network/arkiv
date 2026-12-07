@@ -117,6 +117,46 @@ mod tests {
     }
 
     #[test]
+    fn a_short_legacy_extra_data_value_keeps_the_ordinary_profile() {
+        let mut genesis: serde_json::Value = serde_json::from_str(GENESIS).unwrap();
+        genesis["extraData"] = serde_json::json!("0x41455a01");
+        let spec = ArkivChainSpecParser::parse(&genesis.to_string()).unwrap();
+        assert!(spec.eez().is_none());
+    }
+
+    #[test]
+    fn eez_activation_is_bound_to_the_genesis_hash() {
+        use alloy_primitives::Address;
+        use core::num::NonZeroU64;
+
+        let ordinary = ArkivChainSpecParser::parse("dev").unwrap();
+        assert!(ordinary.eez().is_none());
+        let profile = crate::EezProfile {
+            proposer: Address::repeat_byte(0x21),
+            source_chain_id: NonZeroU64::new(10200).unwrap(),
+        };
+        let mut genesis: serde_json::Value = serde_json::from_str(DEV_GENESIS).unwrap();
+        genesis["config"]["arkiv"]["eez"] = serde_json::json!({
+            "proposer": profile.proposer,
+            "sourceChainId": profile.source_chain_id,
+        });
+        assert!(ArkivChainSpecParser::parse(&genesis.to_string()).is_err());
+        genesis["extraData"] = serde_json::json!(profile.genesis_commitment());
+        let enabled = ArkivChainSpecParser::parse(&genesis.to_string()).unwrap();
+        assert_eq!(enabled.eez().unwrap().proposer, profile.proposer);
+        assert_ne!(enabled.genesis_hash(), ordinary.genesis_hash());
+        let mut missing_profile = genesis.clone();
+        missing_profile["config"]["arkiv"]
+            .as_object_mut()
+            .unwrap()
+            .remove("eez");
+        assert!(ArkivChainSpecParser::parse(&missing_profile.to_string()).is_err());
+        genesis["config"]["arkiv"]["eez"]["proposer"] =
+            serde_json::json!(Address::repeat_byte(0x22));
+        assert!(ArkivChainSpecParser::parse(&genesis.to_string()).is_err());
+    }
+
+    #[test]
     fn genesis_file_parses_like_inline_json() {
         let path = std::env::temp_dir().join(format!(
             "arkiv-chainspec-{}-{}.json",

@@ -88,6 +88,16 @@ alloy_sol_types::sol! {
         bytes32 entityKey;
     }
 
+    interface IEezArkivPatch {
+        function eezPatchRecord(bytes32 key, uint64 sourceChainId, address sourceContract, uint64 requestNonce, bool flag) external;
+        function eezPaidPatchRecord(bytes32 key, uint64 sourceChainId, address sourceContract, uint64 requestNonce, bool flag, uint128 feeCap) external;
+        function eezRefilledPatchRecord(bytes32 key, uint64 sourceChainId, address sourceContract, uint64 requestNonce, bool flag, uint128 feeCap, uint128 refillAmount) external;
+    }
+
+    interface IEezArkivSale {
+        function eezTransferAuthorizedRecord(bytes32 key, uint64 sourceChainId, address sourceContract, uint64 requestNonce, address seller, address buyer) external;
+    }
+
     #[sol(rpc)]
     interface IEntityRegistry {
         function execute(Operation[] ops) external returns (bytes32[] keys);

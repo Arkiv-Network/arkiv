@@ -1452,6 +1452,7 @@ dependencies = [
 name = "arkiv-bindings"
 version = "1.1.1"
 dependencies = [
+ "alloy-consensus",
  "alloy-contract",
  "alloy-primitives",
  "alloy-sol-types",
@@ -1484,6 +1485,26 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "arkiv-eez-driver"
+version = "1.1.1"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-network",
+ "alloy-primitives",
+ "alloy-rpc-types-engine",
+ "alloy-signer-local",
+ "alloy-sol-types",
+ "arkiv-bindings",
+ "clap",
+ "eyre",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -1598,6 +1619,7 @@ dependencies = [
  "arkiv-tokenomics",
  "clap",
  "eyre",
+ "jsonrpsee",
  "reth",
  "reth-chain-state",
  "reth-cli",
@@ -1644,6 +1666,8 @@ dependencies = [
 name = "arkiv-reth-executor"
 version = "1.1.1"
 dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
  "alloy-evm",
  "alloy-primitives",
  "alloy-sol-types",
@@ -1651,6 +1675,7 @@ dependencies = [
  "arkiv-golemdb",
  "arkiv-golemdb-state",
  "arkiv-interfaces",
+ "arkiv-reth-chainspec",
  "arkiv-reth-statemanager",
  "arkiv-tokenomics",
  "eyre",

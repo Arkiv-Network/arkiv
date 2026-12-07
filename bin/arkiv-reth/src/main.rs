@@ -17,6 +17,7 @@
 //!
 //! The node still speaks the Ethereum interface a Lighthouse CL and the SDK expect.
 
+mod eez_rpc;
 mod genesis;
 mod node;
 mod prefill;
@@ -72,6 +73,10 @@ fn open_store(
     path: Option<OsString>,
     experimental: Option<OsString>,
 ) -> eyre::Result<HostStore> {
+    eyre::ensure!(
+        spec.eez().is_none() || path.is_some(),
+        "EEZ requires the metered GolemDB store"
+    );
     if experimental.is_some() && std::env::var_os("ARKIV_STORE_HISTORY").is_some() {
         warn!(target: "arkiv-reth", "ARKIV_STORE_HISTORY is ignored: only GolemDB prunes");
     }
@@ -368,7 +373,7 @@ fn main() {
             (
                 EthEvmConfig::new_with_evm_factory(
                     spec.clone(),
-                    ArkivEvmFactory::new(factory_open(&spec), op_cost),
+                    ArkivEvmFactory::new(factory_open(&spec), op_cost).with_eez(spec.eez()),
                 ),
                 Arc::new(EthBeaconConsensus::new(spec)),
             )
@@ -389,12 +394,16 @@ fn main() {
             let rpc_store = store.clone();
             let rpc_seals = seals.clone();
             // Arkiv node types: Ethereum's, on ArkivChainSpec, with our executor.
+            let eez = builder.config().chain.eez();
+            let eez_patch_stage =
+                eez.map(|_| Arc::new(arkiv_reth_executor::EezPatchStage::default()));
             let node = ArkivNode::new(
                 store.clone(),
                 seals.clone(),
                 op_cost,
                 arkiv_args.rpc_max_concurrent_requests,
-            );
+            )
+            .with_eez_patch_stage(eez, eez_patch_stage.clone());
             // Spelt out rather than `.node(node)`: that convenience pins the
             // provider to reth's `BlockchainProvider`, and the whole point here
             // is to run on ours. `with_types_and_provider` names the provider
@@ -413,6 +422,10 @@ fn main() {
                         arkiv_args.rpc_max_arkiv_requests,
                     )?;
                     ctx.modules.merge_configured(module)?;
+                    if let Some(stage) = &eez_patch_stage {
+                        ctx.auth_module
+                            .merge_auth_methods(eez_rpc::module(stage.clone())?)?;
+                    }
                     info!(target: "arkiv-reth", "arkiv_* RPC namespace registered");
                     Ok(())
                 });

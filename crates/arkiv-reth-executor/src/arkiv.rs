@@ -6,8 +6,9 @@
 use core::fmt;
 use core::marker::PhantomData;
 
+use arkiv_bindings::protocol::{EezAction, EezCall};
 use arkiv_interfaces::constants::ENTITY_MAX_ATTRIBUTES;
-use arkiv_interfaces::entity::{Attribute, CreationFlags, Entity};
+use arkiv_interfaces::entity::{Attribute, AttributeValue, CreationFlags, Entity};
 use arkiv_interfaces::entity_records;
 use arkiv_interfaces::execution::{
     AttributeMutation, ExecEnv, ExecOutput, ExecStatus, Op, OpKind, RevertReason,
@@ -592,16 +593,120 @@ fn hide_expired(found: Option<StoredEntity>, block_number: BlockNumber) -> Optio
 enum Auth {
     OwnerOnly,
     OwnerOrFlag(CreationFlags),
+    Eez(EezCall),
 }
 
 impl Auth {
     fn permits(self, entity: &Entity, caller: &UserAddress) -> bool {
-        if entity.owner == *caller {
-            return true;
-        }
         match self {
-            Auth::OwnerOnly => false,
-            Auth::OwnerOrFlag(flag) => entity.creation_flags.contains(flag),
+            Auth::OwnerOnly => entity.owner == *caller,
+            Auth::OwnerOrFlag(flag) => {
+                entity.owner == *caller || entity.creation_flags.contains(flag)
+            }
+            Auth::Eez(call) => crate::eez_patch::permits(call, entity),
+        }
+    }
+}
+
+impl<V: StateView> ArkivExecutor<V, arkiv_interfaces::gas::OpCost> {
+    pub(crate) fn apply_eez(
+        &self,
+        env: &ExecEnv,
+        state: &mut V,
+        call: EezCall,
+    ) -> Result<Result<(GasBreakdown, OpEffect), RevertReason>, ExecError> {
+        use crate::eez_patch::{FLAG, PATCH_GRANT, SALE_GRANT, patch_grant};
+
+        if self.cost != arkiv_interfaces::gas::OpCost::FromStore {
+            return Err(ExecError::Store("EEZ requires metered GolemDB".into()));
+        }
+        let key = call.key.0;
+        state.begin_frame().map_err(ExecError::store)?;
+        let mut meter = BatchMeter::starting_at(env.golemdb_cost_before);
+        let result = self.mutate(
+            env,
+            state,
+            &mut meter,
+            key,
+            Auth::Eez(call),
+            EntityRead::Whole,
+            |entity| {
+                if matches!(call.action, EezAction::Patch { .. })
+                    && entity.creation_flags.is_readonly()
+                {
+                    return Err(RevertReason::ReadOnly { key });
+                }
+                Ok(())
+            },
+            |entity| {
+                match call.action {
+                    EezAction::Patch { flag, .. } => {
+                        let next_nonce =
+                            call.nonce.checked_add(1).ok_or(RevertReason::NotOwner {
+                                key,
+                                caller: env.caller,
+                                owner: entity.owner,
+                            })?;
+                        let next_grant = patch_grant(call, entity.owner, next_nonce);
+                        apply_mutations(
+                            entity,
+                            &[
+                                AttributeMutation::set_unindexed(FLAG, AttributeValue::Bool(flag)),
+                                AttributeMutation::set_unindexed(
+                                    PATCH_GRANT,
+                                    AttributeValue::Bytes32(next_grant),
+                                ),
+                            ],
+                        );
+                        if entity.attributes.len() > ENTITY_MAX_ATTRIBUTES {
+                            return Err(RevertReason::TooManyAttributes {
+                                count: entity.attributes.len(),
+                                max: ENTITY_MAX_ATTRIBUTES,
+                            });
+                        }
+                    }
+                    EezAction::Transfer { buyer, .. } => {
+                        entity.owner = buyer.into_array();
+                        entity
+                            .attributes
+                            .retain(|attribute| attribute.key != SALE_GRANT);
+                    }
+                }
+                Ok(())
+            },
+        );
+        let mutated = match result {
+            Ok(Ok(mutated)) => mutated,
+            Ok(Err(reason)) => {
+                state.discard_frame().map_err(ExecError::store)?;
+                return Ok(Err(reason));
+            }
+            Err(error) => {
+                let _ = state.discard_frame();
+                return Err(error);
+            }
+        };
+        let effect = match call.action {
+            EezAction::Patch { .. } => {
+                meter.buy(self.growth(&mutated.details).and_then(|units| {
+                    storage_time::patch(0, units, mutated.expires_at, env.block_number)
+                }));
+                self.effect(key, OpKind::Patch, mutated.owner, mutated.expires_at)
+            }
+            EezAction::Transfer { .. } => OpEffect {
+                previous_owner: Some(mutated.owner_before),
+                ..self.effect(key, OpKind::Transfer, mutated.owner, mutated.expires_at)
+            },
+        };
+        match self.spent(env, &meter).filter(|_| !meter.overflowed) {
+            Some(gas) => {
+                state.merge_frame().map_err(ExecError::store)?;
+                Ok(Ok((gas, effect)))
+            }
+            None => {
+                state.discard_frame().map_err(ExecError::store)?;
+                Ok(Err(RevertReason::OutOfGas))
+            }
         }
     }
 }
@@ -826,6 +931,101 @@ mod tests {
             floor_gas,
             ..env(caller, 10)
         }
+    }
+
+    #[test]
+    fn eez_patch_advances_the_owner_grant_nonce() {
+        use crate::eez_patch::{FLAG, PATCH_GRANT, patch_grant};
+        use alloy_primitives::{Address, B256};
+        use arkiv_bindings::protocol::EezFunding;
+        use arkiv_interfaces::gas::OpCost;
+
+        let owner = [0xaa; 20];
+        let mut record = owned_until(7, owner, 50);
+        let call = EezCall {
+            key: B256::from(record.key),
+            source_chain_id: 10200,
+            source_contract: Address::repeat_byte(3),
+            nonce: 0,
+            action: EezAction::Patch {
+                flag: true,
+                funding: EezFunding::Owner,
+            },
+        };
+        record.attributes.push(Attribute::unindexed(
+            PATCH_GRANT.to_vec(),
+            AttributeValue::Bytes32(patch_grant(call, owner, 0)),
+        ));
+        let mut view = seeded_view(&[record]);
+        let exec = ArkivExecutor::with_cost(OpCost::FromStore, TEST_SCHEDULE);
+        let env = priced_env([0xab; 20], 21_000, 0);
+        assert!(exec.apply_eez(&env, &mut view, call).unwrap().is_ok());
+        assert!(exec.apply_eez(&env, &mut view, call).unwrap().is_err());
+        let updated = view
+            .get_entity(call.key.0, ReadMode::ViewWithOverlay)
+            .unwrap()
+            .into_value()
+            .unwrap();
+        assert!(
+            updated
+                .attributes
+                .iter()
+                .any(|a| a.key == FLAG && a.value == AttributeValue::Bool(true))
+        );
+        assert!(updated.attributes.iter().any(|a| a.key == PATCH_GRANT
+            && a.value == AttributeValue::Bytes32(patch_grant(call, owner, 1))));
+    }
+
+    #[test]
+    fn eez_sale_checks_the_seller_and_consumes_the_owner_grant() {
+        use crate::eez_patch::SALE_GRANT;
+        use alloy_primitives::{Address, B256, keccak256};
+        use alloy_sol_types::SolValue;
+        use arkiv_interfaces::gas::OpCost;
+
+        let seller = Address::repeat_byte(0xaa);
+        let buyer = Address::repeat_byte(0xbb);
+        let source = Address::repeat_byte(3);
+        let mut record = owned_until(7, seller.into_array(), 50);
+        let grant = keccak256((seller, 10200u64, source, Address::ZERO, 0u64, buyer).abi_encode());
+        record.attributes.push(Attribute::unindexed(
+            SALE_GRANT.to_vec(),
+            AttributeValue::Bytes32(grant.0),
+        ));
+        let call = EezCall {
+            key: B256::from(record.key),
+            source_chain_id: 10200,
+            source_contract: source,
+            nonce: 0,
+            action: EezAction::Transfer { seller, buyer },
+        };
+        let mut view = seeded_view(&[record]);
+        let exec = ArkivExecutor::with_cost(OpCost::FromStore, TEST_SCHEDULE);
+        let env = priced_env([0xab; 20], 21_000, 0);
+        let wrong_seller = EezCall {
+            action: EezAction::Transfer {
+                seller: Address::repeat_byte(0x33),
+                buyer,
+            },
+            ..call
+        };
+        assert!(
+            exec.apply_eez(&env, &mut view, wrong_seller)
+                .unwrap()
+                .is_err()
+        );
+        assert!(exec.apply_eez(&env, &mut view, call).unwrap().is_ok());
+        let sold = view
+            .get_entity(call.key.0, ReadMode::ViewWithOverlay)
+            .unwrap()
+            .into_value()
+            .unwrap();
+        assert_eq!(sold.owner, buyer.into_array());
+        assert!(
+            sold.attributes
+                .iter()
+                .all(|attribute| attribute.key != SALE_GRANT)
+        );
     }
 
     /// Compute is the transaction's terms, each op's own cost and every store

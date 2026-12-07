@@ -13,6 +13,8 @@ path = "src/main.rs"
 # replaces. Anything more than wiring belongs in one of the crates below.
 
 [dependencies]
+arkiv-bindings.workspace = true
+jsonrpsee.workspace = true
 reth.workspace = true
 # Only for the `#[global_allocator]` declaration in main.rs.
 reth-cli-util.workspace = true
