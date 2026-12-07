@@ -126,7 +126,7 @@ few blocks, and no read or write result shows it.
 
 Such waves happen: on rabdi, Arkiv's test network, at least 30,000 entities expired within a few
 hours of a burst of writes. Without a budget, removing 100,000 entities due in one block would take
-about 8 seconds, four blocks' time.
+about 17 seconds, eight blocks' time.
 
 ## Why this budget
 
@@ -156,9 +156,15 @@ is still stored while they run, and the expiry rule refuses any write to it, as 
 design, since a backlog leaves dead entities in the state.
 
 The cost of this design is one weak case. If blocks stay more than about 1.2 / (1 + r) full, where r
-is a removal's cost over its creation's, 73% for the example's entity, the purge falls behind where a
-fixed 60% would not. The fee market does not let such a run last: at 75% full the base fee rises
-about 6% per block, and the backlog drains once the run ends.
+is a removal's cost over its creation's, 73% for the example's entity, the purge falls behind. The
+fee market does not let such a run last: at 75% full the base fee rises about 6% per block, and the
+backlog drains once the run ends. After 100 full blocks on test nodes it was 52,000 entities behind,
+and clear 44 blocks later.
+
+The chart shows what each budget removed per block on test nodes, and how long a backlog takes to
+clear.
+
+![How fast each purge strategy clears a backlog of expired entities](purging-rates.svg)
 
 ## Alternatives considered
 
@@ -175,15 +181,16 @@ users' writes fail, for 55% of each block.
 
 Pawel's earlier proposal purges at the start of the block with up to 80% of the gas limit whenever
 anything is due, leaving users the rest. It keeps up under every load, and no block does more than a
-full one's work. Users pay: in the same model, with blocks 75% full, they lose 19% to 28% of their gas in
-95% of blocks, and whoever makes 100,000 entities expire at once holds everyone to a quarter of the
-block for about 500 blocks. Its back-pressure, a storage price that rises while the purge lags and a
-refusal of creates above a limit, lets the same wave price out or block everyone's writes.
+full one's work. Users pay: on test nodes, while 30,000 expired entities waited, 14 of the 36
+transactions offered per block got in, and whoever makes a million entities expire at once holds
+everyone to a fifth of the block for 1,056 blocks. Its back-pressure, a storage price that rises
+while the purge lags and a refusal of creates above a limit, lets the same wave price out or block
+everyone's writes.
 
 ## Limits and open questions
 
 Lookups slow down in a very large expiry block. GolemDB reads the whole list of entities sharing an
-expiry block before it cuts a page, so a lookup took 7.6 ms with a million of them, against a flat
+expiry block before it cuts a page, so a lookup took 22 ms with a million of them, against a flat
 `purge_read_cost`. Beyond that size the purge needs GolemDB to return the first entries of a list
 without reading all of it.
 
