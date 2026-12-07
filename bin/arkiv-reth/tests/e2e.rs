@@ -17,7 +17,7 @@ use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{SolCall, SolEvent};
 use arkiv_bindings::{
     Attribute, AttributeType, AttributeValue, ENTITY_MAX_ATTRIBUTES, IEntityRegistry, Ident32,
-    MAX_PURGE_KEYS, Operation, PURGE_CALLER, protocol::purgeExpiredCall,
+    MAX_PURGE_KEYS, Operation, protocol::purgeExpiredCall,
 };
 use arkiv_harness::{
     ARKIV_ADDRESS, ArkivClient, DEV_CHAIN_ID, DEV_KEY_0, DEV_KEY_1, EntityCreationNonce,
@@ -110,38 +110,6 @@ async fn mine_block(client: &ArkivClient<impl Provider>) -> u64 {
         .expect("mined")
 }
 
-/// The keys the producer's purge transaction in block `number` names. Every
-/// block opens with one.
-async fn purged_in_block(client: &ArkivClient<impl Provider>, number: u64) -> Vec<B256> {
-    let block = client
-        .provider()
-        .get_block_by_number(number.into())
-        .full()
-        .await
-        .expect("eth_getBlockByNumber")
-        .unwrap_or_else(|| panic!("block {number} exists"));
-    let purge = block
-        .transactions
-        .txns()
-        .find(|transaction| transaction.inner.signer() == PURGE_CALLER)
-        .unwrap_or_else(|| panic!("block {number} has no purge transaction"));
-    let purge = purge.inner.inner();
-    let input = &purge
-        .as_eip1559()
-        .expect("the purge is an EIP-1559 transaction")
-        .tx()
-        .input;
-    let call = purgeExpiredCall::abi_decode(input).expect("purgeExpired calldata");
-    let receipt = client
-        .provider()
-        .get_transaction_receipt(*purge.tx_hash())
-        .await
-        .expect("eth_getTransactionReceipt")
-        .expect("the purge transaction has a receipt");
-    assert!(receipt.status(), "the purge in block {number} failed");
-    call.entityKeys
-}
-
 /// How many of `keys` hold a record at the tip, expired or not.
 async fn records_left(client: &ArkivClient<impl Provider>, keys: &[B256]) -> usize {
     let mut left = 0;
@@ -161,7 +129,7 @@ async fn mine_to_first_purge(
 ) -> (u64, usize) {
     loop {
         let block = mine_block(client).await;
-        let purged = purged_in_block(client, block).await;
+        let purged = client.purged_in_block(block).await;
         let named = keys.iter().filter(|key| purged.contains(key)).count();
         if named > 0 {
             assert!(

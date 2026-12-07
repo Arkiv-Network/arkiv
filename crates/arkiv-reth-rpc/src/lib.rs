@@ -718,7 +718,7 @@ mod tests {
                 .expect("create");
             let seals = BlockSeals::default();
             let state_root = seals
-                .seal(ExecutionKey::new(2, vec![]), branch)
+                .seal(ExecutionKey::new(2, vec![]), branch, None)
                 .expect("seal")
                 .state_root;
             Self {

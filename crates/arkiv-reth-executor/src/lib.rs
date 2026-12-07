@@ -77,6 +77,9 @@
 pub mod arkiv;
 /// ABI op decoding: `execute(Operation[])` calldata → the spec's `Op`s.
 pub mod decode;
+/// Removing the expired entities a strategy lists, within its work limit: the
+/// purge step's engine.
+mod purge;
 /// Revert-payload encoding: `RevertReason` / `DecodeError` → Solidity error data.
 pub mod revert;
 
@@ -128,6 +131,7 @@ use core::cmp::Ordering;
 use arkiv_interfaces::execution::{ExecEnv, ExecStatus, Op, OpKind};
 use arkiv_interfaces::gas::{CostModel, GasBreakdown, OpCost};
 use arkiv_interfaces::primitives::{Hash, UserAddress, UserBalance};
+use arkiv_interfaces::purge::{PurgeReport, PurgeStrategy};
 use arkiv_interfaces::statemanager::{
     AccountBalancesStore, AccountNoncesStore, BlockRef, EntityCreationNoncesStore, EntityStore,
     ReadMode, StateView,
@@ -480,6 +484,8 @@ pub struct ArkivEvm<DB: Database, I = NoOpInspector> {
     pricing: Result<BlockPricing, String>,
     /// What an op costs beyond the store's receipts, by the kind of store.
     op_cost: OpCost,
+    /// What the purge step removes; `None` removes nothing.
+    purge: Option<PurgeStrategy>,
     /// `(signer, nonce)` of each charged transaction, in order — the half of
     /// [`ExecutionKey`] only the EVM sees.
     ///
@@ -496,6 +502,7 @@ impl<DB: Database, I> ArkivEvm<DB, I> {
         seals: Option<Arc<BlockSeals>>,
         pricing: Result<BlockPricing, String>,
         op_cost: OpCost,
+        purge: Option<PurgeStrategy>,
     ) -> Self {
         Self {
             inner,
@@ -504,6 +511,7 @@ impl<DB: Database, I> ArkivEvm<DB, I> {
             branch: None,
             pricing,
             op_cost,
+            purge,
             executed: core::cell::RefCell::new(Vec::new()),
         }
     }
@@ -529,31 +537,66 @@ impl<DB: Database, I> ArkivEvm<DB, I> {
         }
         Ok(self.branch.insert(branch).id())
     }
+}
 
+impl<DB, I> ArkivEvm<DB, I>
+where
+    DB: Database,
+    I: Inspector<EthEvmContext<DB>, EthInterpreter>,
+{
     /// Close the block's Arkiv execution once its transactions are done: open
     /// the branch if no transaction did, run the purge step on it, and hand it
-    /// over for sealing.
-    fn end_block(&mut self, height: u64) -> Result<OwnedBranch, EVMError<DB::Error>> {
+    /// over for sealing with what the step did.
+    fn end_block(
+        &mut self,
+        height: u64,
+    ) -> Result<(OwnedBranch, Option<PurgeReport>), EVMError<DB::Error>> {
         let base = self
             .pricing
             .as_ref()
             .map_err(|e| EVMError::Custom(e.clone()))?
             .commit_id;
         let branch = self.branch(base)?;
-        purge_step(height, branch);
-        self.branch
+        let purged = self.purge_step(height, branch, base)?;
+        let branch = self
+            .branch
             .take()
-            .ok_or_else(|| EVMError::Custom("the block's branch is not open".into()))
+            .ok_or_else(|| EVMError::Custom("the block's branch is not open".into()))?;
+        Ok((branch, purged))
     }
-}
 
-/// Removing expired entities from the block's state. Runs once in every block
-/// this node builds or validates, with or without transactions, after the
-/// transactions and before the seal, so the block's state root covers it. It is
-/// not a transaction, so none of its work counts as block gas. It removes
-/// nothing yet.
-fn purge_step(height: u64, branch: BranchId) {
-    tracing::debug!(target: "arkiv::purge", height, branch_id = branch.0, removed = 0, "purge step ran");
+    /// Removing expired entities from the block's state. Runs once in every
+    /// block this node builds or validates, with or without transactions, after
+    /// the transactions and before the seal, so the block's state root covers
+    /// it. It is not a transaction, so none of its work counts as block gas.
+    /// With no strategy set, it removes nothing and reports nothing.
+    fn purge_step(
+        &mut self,
+        height: u64,
+        branch: BranchId,
+        base: CommitId,
+    ) -> Result<Option<PurgeReport>, EVMError<DB::Error>> {
+        let Some(strategy) = self.purge else {
+            tracing::debug!(target: "arkiv::purge", height, branch_id = branch.0, removed = 0, "purge step ran");
+            return Ok(None);
+        };
+        let store = self.store.clone();
+        let report = purge::step(&store, branch, base, self.inner.db_mut(), height, strategy)
+            .map_err(|e| EVMError::Custom(format!("purge step: {e}")))?;
+        // Once per execution, and a block can execute several times. The block
+        // that is saved logs its purge once, at info.
+        tracing::debug!(
+            target: "arkiv::purge",
+            height,
+            branch_id = branch.0,
+            removed = report.removed,
+            work = report.work,
+            work_limit = report.work_limit,
+            stopped_at = report.stopped_at.map(|key| tracing::field::display(alloy_primitives::B256::from(key))),
+            "purge step ran",
+        );
+        Ok(Some(report))
+    }
 }
 
 /// The block's price list, read once at its base and kept for its whole life.
@@ -722,8 +765,8 @@ where
             let ended = self.end_block(height);
             let key = ExecutionKey::new(height, core::mem::take(self.executed.get_mut()));
             match ended {
-                Ok(branch) => {
-                    if let Err(error) = seals.seal(key, branch) {
+                Ok((branch, purged)) => {
+                    if let Err(error) = seals.seal(key, branch, purged) {
                         tracing::error!(target: "arkiv::executor", ?error, height, "failed to seal the block's Arkiv state");
                     }
                 }
@@ -1550,6 +1593,7 @@ pub struct ArkivEvmFactory {
     store: HostStore,
     seals: Option<Arc<BlockSeals>>,
     op_cost: OpCost,
+    purge: Option<PurgeStrategy>,
 }
 
 impl ArkivEvmFactory {
@@ -1561,7 +1605,15 @@ impl ArkivEvmFactory {
             store,
             seals: None,
             op_cost,
+            purge: None,
         }
+    }
+
+    /// The same factory, whose EVMs' purge step runs `purge`: the chain's
+    /// `config.arkiv.purge`. `None`, the default, removes nothing.
+    pub const fn with_purge(mut self, purge: Option<PurgeStrategy>) -> Self {
+        self.purge = purge;
+        self
     }
 }
 
@@ -1616,6 +1668,7 @@ impl EvmFactory for ArkivEvmFactory {
             self.seals.clone(),
             BlockPricing::load(&self.store, self.store.head()),
             self.op_cost,
+            self.purge,
         )
     }
 
@@ -1633,6 +1686,7 @@ impl EvmFactory for ArkivEvmFactory {
             self.seals.clone(),
             base.pricing,
             self.op_cost,
+            self.purge,
         )
     }
 }
@@ -1648,13 +1702,25 @@ impl EvmFactory for ArkivEvmFactory {
 pub struct ArkivExecutorBuilder {
     store: HostStore,
     op_cost: OpCost,
+    purge: Option<PurgeStrategy>,
 }
 
 impl ArkivExecutorBuilder {
     /// Build the executor over the store Arkiv's state lives in, with what an
     /// op costs beyond that store's receipts.
     pub const fn new(store: HostStore, op_cost: OpCost) -> Self {
-        Self { store, op_cost }
+        Self {
+            store,
+            op_cost,
+            purge: None,
+        }
+    }
+
+    /// The same builder, whose blocks' purge step runs `purge`: see
+    /// [`ArkivEvmFactory::with_purge`].
+    pub const fn with_purge(mut self, purge: Option<PurgeStrategy>) -> Self {
+        self.purge = purge;
+        self
     }
 }
 
@@ -1677,7 +1743,7 @@ where
         );
         Ok(EthEvmConfig::new_with_evm_factory(
             ctx.chain_spec(),
-            ArkivEvmFactory::new(self.store.clone(), self.op_cost),
+            ArkivEvmFactory::new(self.store.clone(), self.op_cost).with_purge(self.purge),
         ))
     }
 }
@@ -1872,7 +1938,7 @@ mod tests {
 
     /// An in-memory GolemDB with every engine weight set to `weight`, the
     /// test fee schedule, and a funded sender at genesis.
-    fn host_store(weight: u64) -> HostStore {
+    pub(crate) fn host_store(weight: u64) -> HostStore {
         use arkiv_reth_statemanager::{GenesisAccount, seed_genesis};
 
         let mut pricing = arkiv_golemdb::PricingConfig::zero();
@@ -2583,9 +2649,18 @@ mod tests {
         store: &HostStore,
         seals: &Arc<BlockSeals>,
     ) -> ArkivEvm<reth_ethereum::evm::revm::database_interface::EmptyDB> {
+        sealing_evm_with(store, seals, None)
+    }
+
+    /// [`sealing_evm`], whose purge step runs `purge`.
+    pub(crate) fn sealing_evm_with(
+        store: &HostStore,
+        seals: &Arc<BlockSeals>,
+        purge: Option<PurgeStrategy>,
+    ) -> ArkivEvm<reth_ethereum::evm::revm::database_interface::EmptyDB> {
         EthEvmConfig::new_with_evm_factory(
             reth_ethereum::chainspec::MAINNET.clone(),
-            ArkivEvmFactory::new(store.clone(), OpCost::Placeholder),
+            ArkivEvmFactory::new(store.clone(), OpCost::Placeholder).with_purge(purge),
         )
         .with_seals(seals.clone())
         .executor_factory

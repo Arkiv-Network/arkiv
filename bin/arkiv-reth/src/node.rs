@@ -8,6 +8,7 @@
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::{ExecutionData, PayloadAttributes as EthPayloadAttributes};
 use arkiv_interfaces::gas::OpCost;
+use arkiv_interfaces::purge::PurgeStrategy;
 use arkiv_reth_chainspec::ArkivChainSpec;
 use arkiv_reth_executor::{ArkivExecutorBuilder, WithSeals};
 use arkiv_reth_golemdbprovider::ArkivStateRootStrategy;
@@ -61,22 +62,26 @@ pub struct ArkivNode {
     store: HostStore,
     seals: Arc<BlockSeals>,
     op_cost: OpCost,
+    purge: Option<PurgeStrategy>,
     max_rpc_requests: usize,
 }
 
 impl ArkivNode {
     /// The node over the store Arkiv's state lives in, with what an op costs
-    /// beyond that store's receipts, and how many RPC requests run at once.
+    /// beyond that store's receipts, what each block's purge step removes, and
+    /// how many RPC requests run at once.
     pub const fn new(
         store: HostStore,
         seals: Arc<BlockSeals>,
         op_cost: OpCost,
+        purge: Option<PurgeStrategy>,
         max_rpc_requests: usize,
     ) -> Self {
         Self {
             store,
             seals,
             op_cost,
+            purge,
             max_rpc_requests,
         }
     }
@@ -143,7 +148,9 @@ where
 
     fn components_builder(&self) -> Self::ComponentsBuilder {
         EthereumNode::components()
-            .executor(ArkivExecutorBuilder::new(self.store.clone(), self.op_cost))
+            .executor(
+                ArkivExecutorBuilder::new(self.store.clone(), self.op_cost).with_purge(self.purge),
+            )
             .payload(ArkivPayloadServiceBuilder::new(
                 self.store.clone(),
                 self.seals.clone(),
