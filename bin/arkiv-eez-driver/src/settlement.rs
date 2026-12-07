@@ -493,8 +493,14 @@ mod tests {
 
     #[test]
     fn refuses_a_successful_receipt_with_a_different_call() {
-        let (settlement, expected, mut input, logs) = patch_receipt();
-        input.callData = Bytes::new();
+        let (settlement, expected, input, mut logs) = patch_receipt();
+        let mut event = CrossChainCallExecuted::decode_raw_log_validate(
+            logs[1].topics.iter().copied(),
+            &logs[1].data,
+        )
+        .unwrap();
+        event.callData = Bytes::new();
+        logs[1] = log(settlement.registry, event);
         assert!(settlement.verify_events(&logs, &expected, &input).is_err());
     }
 

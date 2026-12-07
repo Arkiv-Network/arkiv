@@ -2088,21 +2088,29 @@ mod tests {
         };
         let owner = HOST_SENDER.into_array();
         let seed = store.begin(Some(store.head())).unwrap();
-        branch_view(&store, seed)
-            .update_entity(EntityUpdates::create(Entity {
-                key: key.0,
-                creator: owner,
-                owner,
-                created_at: 1,
-                updated_at: 1,
-                expires_at: 100,
-                creation_flags: CreationFlags::NONE,
-                attributes: vec![Attribute::unindexed(
-                    eez_patch::PATCH_GRANT.to_vec(),
-                    AttributeValue::Bytes32(eez_patch::patch_grant(operation, owner, 0)),
-                )],
-            }))
-            .unwrap();
+        let mut view = branch_view(&store, seed);
+        if matches!(funding, EezFunding::Refill(_)) {
+            let reserve = arkiv_bindings::protocol::eez_fee_reserve(
+                operation.source_chain_id,
+                operation.source_contract,
+            );
+            view.set_balance(reserve.into_array(), UserBalance::from_u64(100_000_000))
+                .unwrap();
+        }
+        view.update_entity(EntityUpdates::create(Entity {
+            key: key.0,
+            creator: owner,
+            owner,
+            created_at: 1,
+            updated_at: 1,
+            expires_at: 100,
+            creation_flags: CreationFlags::NONE,
+            attributes: vec![Attribute::unindexed(
+                eez_patch::PATCH_GRANT.to_vec(),
+                AttributeValue::Bytes32(eez_patch::patch_grant(operation, owner, 0)),
+            )],
+        }))
+        .unwrap();
         let seed = store.commit_tagged(seed, parent.0).unwrap();
         let mut evm = ArkivEvmFactory::new(store.clone(), OpCost::FromStore)
             .with_eez(Some(profile))
