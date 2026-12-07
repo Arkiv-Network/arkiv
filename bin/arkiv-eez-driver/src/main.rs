@@ -114,10 +114,15 @@ async fn main() -> Result<()> {
         "wrong Arkiv chain or genesis"
     );
     let head = header(&arkiv, json!("latest")).await?;
+    let finalized: Option<Header> = arkiv
+        .call("eth_getBlockByNumber", json!(["finalized", false]))
+        .await?;
     let base = Forkchoice {
         head: head.hash,
         safe: tracked_hash(&arkiv, "safe", config.arkiv_genesis).await?,
-        finalized: tracked_hash(&arkiv, "finalized", config.arkiv_genesis).await?,
+        finalized: finalized
+            .as_ref()
+            .map_or(config.arkiv_genesis, |head| head.hash),
     };
     match args.command {
         Command::Seed { timestamp, output } => {
@@ -270,8 +275,9 @@ async fn main() -> Result<()> {
                 "settled update does not match the Arkiv head"
             );
             ensure!(
-                base.finalized == fields.block_hash
-                    || header(&arkiv, json!("finalized")).await?.number < fields.block_number,
+                finalized.as_ref().is_none_or(|head| {
+                    head.hash == fields.block_hash || head.number < fields.block_number
+                }),
                 "settlement would move Arkiv finality back"
             );
             engine::validate(&api, &settled.candidate).await?;
