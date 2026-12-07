@@ -76,9 +76,10 @@ const PURGE_ENVELOPE_KEY: &str = "8b3a350cf5c34c9194ca3a545d4b54b69356a5f5a39d9c
 /// (`BasicPayloadJob::resolve_kind`), so two seals can be in flight and
 /// "whichever sealed last" is the wrong answer for one of them.
 ///
-/// `None` falls back to reth's own state root. That happens when no seal
-/// matches — a build that never reached `Evm::finish`, or an empty block, which
-/// charges nothing and so seals nothing.
+/// `None` makes reth fall back to its own state root, which on this node is the
+/// parent's. Every finished build seals, empty blocks included, so `None` means
+/// this build failed to, and `build_block` refuses its payload
+/// ([`root_is_its_seal`]).
 fn arkiv_state_root_resolver(seals: Arc<BlockSeals>) -> PayloadStateRootResolver {
     Arc::new(move |request: &PayloadStateRootRequest<'_>| {
         let key = ExecutionKey::new(
@@ -609,6 +610,20 @@ where
             },
         );
         let execution_assembly = phase.elapsed();
+        let result = result.and_then(|outcome| {
+            if outcome
+                .payload()
+                .is_none_or(|payload| root_is_its_seal(&self.seals, payload))
+            {
+                Ok(outcome)
+            } else {
+                Err(reth_payload_builder_primitives::PayloadBuilderError::other(
+                    std::io::Error::other(format!(
+                        "block {block}'s state root is not the root its own execution sealed"
+                    )),
+                ))
+            }
+        });
         let outcome = match &result {
             Ok(BuildOutcome::Better { .. }) => "better",
             Ok(BuildOutcome::Freeze(_)) => "frozen",
@@ -634,6 +649,21 @@ where
         );
         result
     }
+}
+
+/// Whether `payload`'s header carries the root its own execution sealed. Every
+/// finished build seals, so one that did not got reth's fallback root: the
+/// parent's, not this block's.
+fn root_is_its_seal(seals: &BlockSeals, payload: &EthBuiltPayload) -> bool {
+    let block = payload.recovered_block();
+    let key = ExecutionKey::new(
+        block.number,
+        block
+            .transactions_recovered()
+            .map(|tx| (tx.signer().into_array(), tx.nonce()))
+            .collect(),
+    );
+    seals.root_of(&key).map(B256::from) == Some(block.state_root)
 }
 
 /// What a built block carries. Every block opens with the purge.
@@ -712,5 +742,74 @@ where
     }
     fn set_skip_blobs(&mut self, skip: bool) {
         self.rest.set_skip_blobs(skip)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkiv_interfaces::{constants, entity_records};
+    use arkiv_reth_statemanager::OwnedBranch;
+    use reth_ethereum::{Block, primitives::RecoveredBlock};
+
+    /// An empty block 1 whose header carries `state_root`.
+    fn payload(state_root: B256) -> EthBuiltPayload {
+        let mut block = Block::default();
+        block.header.number = 1;
+        block.header.state_root = state_root;
+        EthBuiltPayload::new(
+            Arc::new(RecoveredBlock::new_unhashed(block, vec![])),
+            U256::ZERO,
+            None,
+            None,
+        )
+    }
+
+    /// An empty in-memory GolemDB store.
+    fn store() -> HostStore {
+        let limit = |bytes: usize| u32::try_from(bytes).unwrap();
+        let genesis = arkiv_golemdb::Genesis::new(
+            arkiv_golemdb::HashAlgorithm::Keccak256,
+            arkiv_golemdb::CellLimits {
+                max_cell_name_len: limit(constants::MAX_ATTRIBUTE_NAME_BYTES),
+                max_str_len: limit(constants::MAX_STR_BYTES),
+                max_bytes_len: limit(constants::MAX_BYTES_VALUE_LEN),
+            },
+            arkiv_golemdb::RecordLimits {
+                max_cells: entity_records::MAX_RECORD_CELLS as u64,
+                max_indexed_cells: entity_records::MAX_RECORD_INDEXED_CELLS as u64,
+            },
+            None,
+            arkiv_golemdb::PricingConfig::zero(),
+        );
+        let config = arkiv_golemdb::GolemDbConfig {
+            genesis,
+            segments: vec![],
+            host_schemas: vec![],
+        };
+        Arc::new(arkiv_golemdb::GolemDbStore::open_memory(&config).expect("open GolemDB"))
+    }
+
+    /// A payload is handed out only with the root its own execution sealed:
+    /// not with another root, and not when its execution left no seal.
+    #[test]
+    fn a_payload_needs_its_own_seals_root() {
+        let store = store();
+        let seals = BlockSeals::default();
+        assert!(
+            !root_is_its_seal(&seals, &payload(B256::ZERO)),
+            "accepted without a seal"
+        );
+
+        let branch = OwnedBranch::begin(&store).expect("open a branch");
+        let sealed = seals
+            .seal(ExecutionKey::new(1, vec![]), branch)
+            .expect("seal");
+        let root = B256::from(sealed.state_root);
+        assert!(root_is_its_seal(&seals, &payload(root)));
+        assert!(
+            !root_is_its_seal(&seals, &payload(B256::repeat_byte(0x11))),
+            "accepted with another root"
+        );
     }
 }

@@ -1709,6 +1709,7 @@ dependencies = [
  "alloy-signer-local",
  "alloy-sol-types",
  "arkiv-bindings",
+ "arkiv-golemdb",
  "arkiv-interfaces",
  "arkiv-reth-executor",
  "arkiv-reth-rpc",

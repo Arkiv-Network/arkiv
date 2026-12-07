@@ -33,6 +33,7 @@ use reth_engine_tree::tree::state_root_strategy::{
 use reth_evm::ConfigureEvm;
 use reth_primitives_traits::{NodePrimitives, RecoveredBlock};
 use reth_provider::{BlockExecutionOutput, ProviderResult};
+use reth_storage_errors::provider::ProviderError;
 use reth_trie::updates::TrieUpdates;
 
 /// Answers engine validation with the root GolemDB sealed.
@@ -93,15 +94,18 @@ impl<N: NodePrimitives> StateRootJob<N> for ArkivStateRootJob {
                 .collect(),
         );
 
-        // Falling back to the header's own root rather than erroring. A block
-        // whose execution left no seal is one Arkiv charged nothing for -- an
-        // empty block -- and refusing those would stall the chain on the first
-        // quiet slot. A block that *did* seal and disagrees still fails, in
-        // reth's own root check a moment later, which is where it belongs.
-        let state_root = self
-            .seals
-            .root_of(&key)
-            .map_or_else(|| block.header().state_root(), B256::from);
+        // Every block this node validates seals, empty ones included, so a
+        // missing seal is a fault on this node, not in the block: an error,
+        // which leaves the block unjudged, never the header's own root, which
+        // would accept any root. A seal that disagrees with the header fails
+        // reth's own root check a moment later.
+        let state_root = self.seals.root_of(&key).map(B256::from).ok_or_else(|| {
+            ProviderError::other(std::io::Error::other(format!(
+                "block {} ({}) has no Arkiv seal, so its state root cannot be checked",
+                block.header().number(),
+                block.hash(),
+            )))
+        })?;
 
         // No trie updates, ever: Arkiv maintains no account trie, which is the
         // deliberate trade recorded in #145 -- `eth_getProof` cannot be served
@@ -110,5 +114,34 @@ impl<N: NodePrimitives> StateRootJob<N> for ArkivStateRootJob {
             state_root,
             Arc::new(TrieUpdates::default()),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reth_ethereum_primitives::{Block, EthPrimitives, Receipt};
+    use reth_trie::HashedPostState;
+
+    /// A block whose execution left no seal is an error, never accepted with
+    /// whatever root its header carries.
+    #[test]
+    fn a_block_without_a_seal_is_not_given_its_headers_root() {
+        let mut block = Block::default();
+        block.header.number = 1;
+        block.header.state_root = B256::repeat_byte(0x11);
+        let block = RecoveredBlock::new_unhashed(block, vec![]);
+        let output = Arc::new(BlockExecutionOutput::<Receipt> {
+            result: Default::default(),
+            state: Default::default(),
+        });
+        let hashed = LazyHashedPostState::ready(Arc::new(HashedPostState::default()));
+        let mut job = ArkivStateRootJob {
+            seals: Arc::new(BlockSeals::default()),
+        };
+
+        let outcome = StateRootJob::<EthPrimitives>::finish(&mut job, &block, output, &hashed);
+
+        assert!(outcome.is_err(), "accepted without a seal");
     }
 }
