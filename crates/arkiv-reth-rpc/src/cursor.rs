@@ -1,12 +1,12 @@
 //! Opaque pagination cursors for `arkiv_query`.
 //!
-//! A cursor is base64 of two little things: the entity id to resume below, and a
-//! **binding** — a hash of the query text, the block the page was evaluated
-//! against, and the projection. Resuming with a cursor whose binding doesn't
+//! A cursor is base64 of three little things: the position to resume at, the
+//! block its page was read at, and a **binding** — a hash of the query text,
+//! that block, and the projection. Resuming with a cursor whose binding doesn't
 //! match the current request is an error rather than a silently different page.
 //!
-//! That matters because the underlying position is just an entity id. Handed a
-//! bare id, a caller could pair page 2 of one query with page 1 of another and
+//! That matters because the underlying position is just an offset. Handed a
+//! bare offset, a caller could pair page 2 of one query with page 1 of another and
 //! get a result set that never existed at any single moment. Binding makes that
 //! combination fail loudly, and keeps the encoding opaque so nobody builds a
 //! client that arithmetics on it.
@@ -61,28 +61,64 @@ pub fn binding(query: &str, block: u64, projection_fingerprint: &[u8]) -> Bindin
     out
 }
 
-/// Encode a resume position for a request with this binding.
-pub fn encode(entity_id: u64, binding: Binding) -> String {
-    let mut raw = [0u8; BINDING_LEN + size_of::<u64>()];
+/// A cursor as its caller sent it back, before it is checked against the
+/// request it came with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cursor {
+    /// The block the cursor's page was read at, and so the block every later
+    /// page is read at.
+    pub block: u64,
+    position: u64,
+    binding: Binding,
+}
+
+impl Cursor {
+    /// Where to resume, if this cursor was issued for a request with this
+    /// binding.
+    pub fn position(&self, expected: Binding) -> Result<u64, CursorError> {
+        if self.binding == expected {
+            Ok(self.position)
+        } else {
+            Err(CursorError::Mismatched)
+        }
+    }
+}
+
+/// Bytes of an encoded cursor: the binding, the block, the position.
+const RAW_LEN: usize = BINDING_LEN + 2 * size_of::<u64>();
+
+/// Encode a resume position for a request with this binding, read at `block`.
+///
+/// The block is in the binding too. It is carried in the open as well so the
+/// next request need not name it: a cursor alone says which block to read.
+pub fn encode(position: u64, block: u64, binding: Binding) -> String {
+    let mut raw = [0u8; RAW_LEN];
     raw[..BINDING_LEN].copy_from_slice(&binding);
-    raw[BINDING_LEN..].copy_from_slice(&entity_id.to_be_bytes());
+    raw[BINDING_LEN..BINDING_LEN + 8].copy_from_slice(&block.to_be_bytes());
+    raw[BINDING_LEN + 8..].copy_from_slice(&position.to_be_bytes());
     format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(raw))
 }
 
-/// Decode a cursor, checking it was issued for this same request.
-pub fn decode(text: &str, expected: Binding) -> Result<u64, CursorError> {
+/// Read a cursor back. Whether it belongs to the request at hand is a second
+/// question, answered by [`Cursor::position`] once the block is known.
+pub fn parse(text: &str) -> Result<Cursor, CursorError> {
     let encoded = text.strip_prefix(PREFIX).ok_or(CursorError::Malformed)?;
     let raw = URL_SAFE_NO_PAD
         .decode(encoded)
         .map_err(|_| CursorError::Malformed)?;
-    if raw.len() != BINDING_LEN + size_of::<u64>() {
+    if raw.len() != RAW_LEN {
         return Err(CursorError::Malformed);
     }
-    if raw[..BINDING_LEN] != expected {
-        return Err(CursorError::Mismatched);
-    }
-    let id_bytes: [u8; 8] = raw[BINDING_LEN..].try_into().expect("checked length");
-    Ok(u64::from_be_bytes(id_bytes))
+    let word = |at: usize| -> u64 {
+        u64::from_be_bytes(raw[at..at + 8].try_into().expect("checked length"))
+    };
+    let mut binding = [0u8; BINDING_LEN];
+    binding.copy_from_slice(&raw[..BINDING_LEN]);
+    Ok(Cursor {
+        block: word(BINDING_LEN),
+        position: word(BINDING_LEN + 8),
+        binding,
+    })
 }
 
 #[cfg(test)]
@@ -90,56 +126,85 @@ mod tests {
     use super::*;
 
     const FINGERPRINT: &[u8] = b"select";
+    const BLOCK: u64 = 7;
 
     fn bound() -> Binding {
-        binding("a = true", 7, FINGERPRINT)
+        binding("a = true", BLOCK, FINGERPRINT)
+    }
+
+    fn position(text: &str, expected: Binding) -> Result<u64, CursorError> {
+        parse(text)?.position(expected)
     }
 
     #[test]
     fn a_cursor_round_trips_within_its_own_request() {
-        let cursor = encode(42, bound());
-        assert_eq!(decode(&cursor, bound()).unwrap(), 42);
+        let cursor = encode(42, BLOCK, bound());
+        assert_eq!(position(&cursor, bound()).unwrap(), 42);
         // Including the edges.
-        assert_eq!(decode(&encode(0, bound()), bound()).unwrap(), 0);
+        assert_eq!(position(&encode(0, BLOCK, bound()), bound()).unwrap(), 0);
         assert_eq!(
-            decode(&encode(u64::MAX, bound()), bound()).unwrap(),
+            position(&encode(u64::MAX, BLOCK, bound()), bound()).unwrap(),
             u64::MAX
+        );
+    }
+
+    /// The next request can leave `atBlock` out: the cursor names the block.
+    #[test]
+    fn a_cursor_carries_the_block_its_page_was_read_at() {
+        assert_eq!(parse(&encode(42, BLOCK, bound())).unwrap().block, BLOCK);
+        assert_eq!(
+            parse(&encode(0, u64::MAX, bound())).unwrap().block,
+            u64::MAX
+        );
+    }
+
+    /// The block in the open is a convenience, not what the cursor is checked
+    /// by: one edited to name another block no longer matches its binding.
+    #[test]
+    fn a_cursor_moved_to_another_block_is_refused() {
+        let moved = parse(&encode(42, BLOCK + 1, bound())).unwrap();
+        let at_its_claimed_block = binding("a = true", moved.block, FINGERPRINT);
+        assert_eq!(
+            moved.position(at_its_claimed_block),
+            Err(CursorError::Mismatched)
         );
     }
 
     #[test]
     fn cursors_are_opaque_and_carry_the_scheme_marker() {
-        let cursor = encode(42, bound());
+        let cursor = encode(42, BLOCK, bound());
         assert!(cursor.starts_with("b64:"), "{cursor}");
-        // The id is not readable in the open, so nobody can do arithmetic on it.
+        // The position is not readable in the open, so nobody can do arithmetic on it.
         assert!(!cursor.contains("42"), "{cursor}");
     }
 
     #[test]
     fn a_cursor_from_another_request_is_refused() {
-        let cursor = encode(42, bound());
+        let cursor = encode(42, BLOCK, bound());
         for other in [
             binding("a = false", 7, FINGERPRINT),    // different query
             binding("a = true", 8, FINGERPRINT),     // different block
             binding("a = true", 7, b"other select"), // different projection
         ] {
-            assert_eq!(decode(&cursor, other), Err(CursorError::Mismatched));
+            assert_eq!(position(&cursor, other), Err(CursorError::Mismatched));
         }
     }
 
     #[test]
     fn malformed_cursors_are_told_apart_from_mismatched_ones() {
-        assert_eq!(decode("", bound()), Err(CursorError::Malformed));
-        assert_eq!(decode("0x2a", bound()), Err(CursorError::Malformed));
+        assert_eq!(position("", bound()), Err(CursorError::Malformed));
+        assert_eq!(position("0x2a", bound()), Err(CursorError::Malformed));
         // The old transparent-hex form is no longer a cursor.
-        assert_eq!(decode("b64:!!!!", bound()), Err(CursorError::Malformed));
-        assert_eq!(
-            decode(
-                &format!("b64:{}", URL_SAFE_NO_PAD.encode([0u8; 4])),
-                bound()
-            ),
-            Err(CursorError::Malformed),
-        );
+        assert_eq!(position("b64:!!!!", bound()), Err(CursorError::Malformed));
+        for wrong_length in [4, 16, 25] {
+            assert_eq!(
+                position(
+                    &format!("b64:{}", URL_SAFE_NO_PAD.encode(vec![0u8; wrong_length])),
+                    bound()
+                ),
+                Err(CursorError::Malformed),
+            );
+        }
     }
 
     #[test]
