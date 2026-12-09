@@ -396,7 +396,7 @@ JSON-RPC 2.0, positional params `[queryString, options?]`. Chain quantities are
 
 | field | type | default | rules |
 |---|---|---|---|
-| `atBlock` | hex quantity | head | must be within the node's retained range |
+| `atBlock` | hex quantity | head, or the `cursor`'s block | must be within the node's retained range |
 | `select` | object | `{ "key": true }` | everything except `key` defaults **off** |
 | `limit` | hex quantity | node default | node max 100 |
 | `offset` | hex quantity | `0` | matches to skip before the first page |
@@ -404,8 +404,12 @@ JSON-RPC 2.0, positional params `[queryString, options?]`. Chain quantities are
 
 **Paging** — the first request may skip into the matches with `offset`; every
 later page comes from the previous response's `cursor`, which carries its own
-position (so it continues past the offset rather than restarting). Sending
-both in one request is not yet specified. An `offset` at or past the end of
+position (so it continues past the offset rather than restarting) and its
+page's block: a request with a `cursor` and no `atBlock` is read at the block
+the cursor was issued at, not at the head. An `atBlock` sent with a cursor must
+be that same block, or the cursor is refused. A cursor whose block can no
+longer be queried is refused as an unavailable block. Sending `offset` and
+`cursor` both in one request is not yet specified. An `offset` at or past the end of
 the matches gives an empty page and no `cursor`.
 
 **Projections** (`select`) — flat, per-field booleans:

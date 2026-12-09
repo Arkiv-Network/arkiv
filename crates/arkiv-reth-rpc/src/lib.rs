@@ -448,15 +448,30 @@ where
             )));
         }
     };
+    // A cursor names the block its page was read at, so the pages after the
+    // first are read there with no `atBlock` in the request. One that is given
+    // has to agree: a cursor is not carried to another block.
+    let resume = options
+        .cursor
+        .as_deref()
+        .map(cursor::parse)
+        .transpose()
+        .map_err(|e| cursor_error(e.message()))?;
+    let at_block = match (at_block, resume) {
+        (Some(named), Some(resumed)) if named != resumed.block => {
+            return Err(cursor_error(cursor::CursorError::Mismatched.message()));
+        }
+        (named, resumed) => named.or(resumed.map(|resumed| resumed.block)),
+    };
     read_at(
         || resolve_at(provider, store, seals, at_block),
         |block_number, at| {
             let binding = cursor::binding(q, block_number, &projection.fingerprint());
-            let offset = match options.cursor.as_deref() {
+            let offset = match resume {
                 None => options.offset.unwrap_or(0),
-                Some(text) => {
-                    cursor::decode(text, binding).map_err(|e| cursor_error(e.message()))?
-                }
+                Some(resumed) => resumed
+                    .position(binding)
+                    .map_err(|e| cursor_error(e.message()))?,
             };
 
             let live = live_at(statement.filter.clone(), block_number);
@@ -496,7 +511,7 @@ where
             Ok(QueryResponse {
                 data,
                 block_number,
-                cursor: more.then(|| cursor::encode(offset + limit, binding)),
+                cursor: more.then(|| cursor::encode(offset + limit, block_number, binding)),
                 count: page.total_matched,
             })
         },
