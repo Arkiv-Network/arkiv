@@ -499,10 +499,10 @@ struct Candidate {
     purged: Option<PurgeReport>,
 }
 
-/// One line per saved block with a purge strategy on: what its purge step
-/// removed, and how many expired entities the saved state still holds.
+/// One log line per saved block with a purge strategy on, and the same numbers
+/// as metrics: what the step removed, and the expired entities still stored.
 fn log_purge(store: &HostStore, height: u64, commit: CommitId, report: PurgeReport) {
-    // Only for the log, so a failed count does not fail the block.
+    // Only for the log and metrics, so a failed count does not fail the block.
     let expired_left = store
         .count(Some(commit), &expired_filter(height), None)
         .map(|count| count.into_value())
@@ -510,6 +510,11 @@ fn log_purge(store: &HostStore, height: u64, commit: CommitId, report: PurgeRepo
             tracing::warn!(target: "arkiv::purge", height, ?error, "could not count expired entities");
         })
         .ok();
+    metrics::counter!("arkiv_purge_removed_total").increment(report.removed);
+    metrics::counter!("arkiv_purge_work_total").increment(report.work);
+    if let Some(left) = expired_left {
+        metrics::gauge!("arkiv_purge_expired_left").set(left as f64);
+    }
     tracing::info!(
         target: "arkiv::purge",
         height,

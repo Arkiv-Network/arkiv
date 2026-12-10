@@ -29,6 +29,8 @@ reth-engine-tree.workspace = true
 reth-provider.workspace = true
 tracing.workspace = true
 eyre.workspace = true
+# The purge's numbers for each saved block.
+metrics.workspace = true
 
 [dev-dependencies]
 arkiv-interfaces = { workspace = true, features = ["conformance"] }
