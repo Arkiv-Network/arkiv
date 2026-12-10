@@ -160,6 +160,38 @@ fn seal_and_commit(
 /// that does not fit 64 bits, which JSON parsing rounds and so could not be
 /// written back as it was.
 pub fn set_prefilled_root(genesis: &str, root: B256) -> Result<String> {
+    edit_arkiv(genesis, |arkiv| {
+        if let Some(existing) = arkiv.get(PREFILLED_ROOT) {
+            ensure!(
+                existing.as_str().and_then(|s| s.parse::<B256>().ok()) == Some(root),
+                "the genesis file's {PREFILLED_ROOT} is already {existing}, not {root}"
+            );
+        }
+        arkiv.insert(PREFILLED_ROOT.to_owned(), Value::String(root.to_string()));
+        Ok(())
+    })
+}
+
+/// The genesis file `genesis` without `config.arkiv.prefilledBlockZeroStateRoot`,
+/// written out again, or `None` if it has no such field. For archives that
+/// changed after finalizing: the next `--finalize` writes their root.
+pub fn clear_prefilled_root(genesis: &str) -> Result<Option<String>> {
+    let mut had = false;
+    let text = edit_arkiv(genesis, |arkiv| {
+        had = arkiv.remove(PREFILLED_ROOT).is_some();
+        Ok(())
+    })?;
+    Ok(had.then_some(text))
+}
+
+const PREFILLED_ROOT: &str = "prefilledBlockZeroStateRoot";
+
+/// The genesis file `genesis` with `edit` applied to its `config.arkiv`
+/// section, written out again. See [`set_prefilled_root`] for what is refused.
+fn edit_arkiv(
+    genesis: &str,
+    edit: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<()>,
+) -> Result<String> {
     let mut file: Value =
         serde_json::from_str(genesis).map_err(|e| eyre!("parse the genesis file: {e}"))?;
     if let Some(at) = inexact_number(&file, String::new()) {
@@ -174,14 +206,7 @@ pub fn set_prefilled_root(genesis: &str, root: B256) -> Result<String> {
         .ok_or_else(|| {
             eyre!("the genesis file has no config.arkiv section: it is not a chain on GolemDB")
         })?;
-    let field = "prefilledBlockZeroStateRoot";
-    if let Some(existing) = arkiv.get(field) {
-        ensure!(
-            existing.as_str().and_then(|s| s.parse::<B256>().ok()) == Some(root),
-            "the genesis file's {field} is already {existing}, not {root}"
-        );
-    }
-    arkiv.insert(field.to_owned(), Value::String(root.to_string()));
+    edit(arkiv)?;
     let mut text = serde_json::to_string_pretty(&file).expect("JSON serializes");
     text.push('\n');
     Ok(text)
