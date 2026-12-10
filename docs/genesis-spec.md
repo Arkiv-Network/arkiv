@@ -242,6 +242,31 @@ A chain without the field is unchanged.
 
 Every other store is refused with what to do; the [runbook](prefill-runbook.md#when-the-node-refuses-to-start) lists the messages. Changing the field, or adding it to a chain that has started, makes another chain.
 
+## 8. `purge`
+
+How the chain removes expired entities. Without the field, the purge step that runs in every block removes nothing, and the purge transaction at the start of each block removes them, as before.
+
+```json
+{
+  "config": {
+    "arkiv": {
+      "golemdb": { "…": "…" },
+      "purge": { "strategy": "creation_order", "work_limit": 170000 }
+    }
+  }
+}
+```
+
+`strategy` names the rules the step follows: which expired entities it removes first, and how it decides when a block has done enough. The rules are in the node's code. The other fields are that strategy's own settings, so each strategy has its own.
+
+The only strategy today is `creation_order`. It takes the entities whose expiry block has come, as the parent block's state lists them, in the order they were created, skips any that the block's transactions already removed, and stops at the first one that does not fit the work left. What it did not get to waits for the next block. Finding the entities can read every expired entity still stored, so `creation_order` is for tests, not for production. The order is GolemDB's; the in-memory store lists them by key.
+
+`work_limit` is the most deletion work one block's step may do. Removing an entity counts as its deletion cost, `purge_cost`: 10,000, plus 5,000 for each indexed attribute, which is what the purge transaction pays for the same removal in gas. It is not block gas, and nobody pays for it.
+
+An entity that costs more than the whole `work_limit` stops the step at that entity in every block, until something else removes the entity. The purge transaction does not remove block 0's entities, so on a prefilled chain nothing else does. A `work_limit` of at least 170,000, the cost of an entity with the most indexed attributes an entity can have (32), avoids it. The node does not refuse a smaller one.
+
+Every node of a chain has to run the same purge, so the node reads the field once, at start, and an unknown strategy, a missing or unknown field, or a malformed value stops it with the reason. The field must be an object: `null` or a list is refused too, and for no purge the field is left out. The field is not committed to the store, so block 0's hash does not depend on it. A node whose file differs from its peers' agrees with them until the first block whose purge removes something else; from there they refuse each other's blocks. Changing the field on a running chain does the same. On a prefilled chain the field is also part of the file's hash the prefill records (section 7), so there a node whose file names another purge than the prefill's does not start.
+
 ## Implementation plan
 
 Phase 3 pricing persistence, host declarations, version checks and executor

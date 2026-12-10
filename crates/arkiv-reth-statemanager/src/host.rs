@@ -27,6 +27,7 @@ use arkiv_interfaces::entity::AttributeValue;
 use arkiv_interfaces::primitives::{
     EntityAddress, EntityCreationNonce, UserAddress, UserBalance, UserNonce,
 };
+use arkiv_interfaces::purge::{PurgeReport, expired_filter};
 use arkiv_interfaces::statemanager::{
     AccountBalancesStore, AccountNoncesStore, BlockRef, Commitment, EntityCreationNoncesStore,
     EntityStore, EntityUpdates, EqualityIndexStore, RangeIndexStore, ReadMode, StateCommit,
@@ -477,7 +478,7 @@ impl ExecutionKey {
 /// while two builds race.
 #[derive(Debug, Default)]
 pub struct BlockSeals {
-    pending: Mutex<BTreeMap<u64, Vec<(OwnedBranch, SealedCommit)>>>,
+    pending: Mutex<BTreeMap<u64, Vec<Candidate>>>,
     by_execution: Mutex<BTreeMap<ExecutionKey, SealedCommit>>,
     /// The last canonical block adoption finished with, committed or not.
     finished: Mutex<Option<[u8; 32]>>,
@@ -489,14 +490,52 @@ pub struct BlockSeals {
     adopting: Mutex<()>,
 }
 
+/// A sealed branch waiting for its block to be saved, with what its purge step
+/// did.
+#[derive(Debug)]
+struct Candidate {
+    branch: OwnedBranch,
+    sealed: SealedCommit,
+    purged: Option<PurgeReport>,
+}
+
+/// One line per saved block with a purge strategy on: what its purge step
+/// removed, and how many expired entities the saved state still holds.
+fn log_purge(store: &HostStore, height: u64, commit: CommitId, report: PurgeReport) {
+    // Only for the log, so a failed count does not fail the block.
+    let expired_left = store
+        .count(Some(commit), &expired_filter(height), None)
+        .map(|count| count.into_value())
+        .inspect_err(|error| {
+            tracing::warn!(target: "arkiv::purge", height, ?error, "could not count expired entities");
+        })
+        .ok();
+    tracing::info!(
+        target: "arkiv::purge",
+        height,
+        removed = report.removed,
+        work = report.work,
+        work_limit = report.work_limit,
+        stopped_at = report.stopped_at.map(|key| tracing::field::display(B256::from(key))),
+        expired_left,
+        "block saved with its purge",
+    );
+}
+
 impl BlockSeals {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Seal `branch` as a candidate for the execution `key` describes. A branch
-    /// that fails to seal is discarded, as [`failed`](Self::failed) describes.
-    pub fn seal(&self, key: ExecutionKey, branch: OwnedBranch) -> Result<SealedCommit, ViewError> {
+    /// Seal `branch` as a candidate for the execution `key` describes, with
+    /// what its purge step did (`None` with no purge strategy). A branch that
+    /// fails to seal is discarded, as [`failed`](Self::failed) describes.
+    pub fn seal(
+        &self,
+        key: ExecutionKey,
+        branch: OwnedBranch,
+        purged: Option<PurgeReport>,
+    ) -> Result<SealedCommit, ViewError> {
         let started = Instant::now();
         let height = key.height;
         let branch_id = branch.id().0;
@@ -507,7 +546,11 @@ impl BlockSeals {
                 .expect("the seal registry's lock is never poisoned")
                 .entry(key.height)
                 .or_default()
-                .push((branch, sealed));
+                .push(Candidate {
+                    branch,
+                    sealed,
+                    purged,
+                });
             // Last writer wins. Two executions can share a key and still differ,
             // by a replaced transaction, another fee recipient or another list in
             // the purge transaction, and then a lookup can return the other's
@@ -609,7 +652,7 @@ impl BlockSeals {
                 .expect("the seal registry's lock is never poisoned");
             lock_wait = phase.elapsed();
             let phase = Instant::now();
-            let stale: BTreeMap<u64, Vec<(OwnedBranch, SealedCommit)>> = {
+            let stale: BTreeMap<u64, Vec<Candidate>> = {
                 let mut pending = self
                     .pending
                     .lock()
@@ -625,9 +668,7 @@ impl BlockSeals {
                 .into_iter()
                 .filter(|(h, _)| *h == height)
                 .flat_map(|(_, candidates)| candidates)
-                .filter(|(_, sealed)| sealed.state_root == state_root)
-                .map(|(branch, _)| branch)
-                .next_back();
+                .rfind(|candidate| candidate.sealed.state_root == state_root);
             self.forget_executions_through(height);
             let saved = store.commit_by_tag(block_hash);
             candidate = phase.elapsed();
@@ -635,7 +676,12 @@ impl BlockSeals {
                 outcome = "already_committed";
                 return Ok(Some(saved));
             }
-            let Some(branch) = winner else {
+            let Some(Candidate {
+                branch,
+                purged: winner_purged,
+                ..
+            }) = winner
+            else {
                 outcome = "no_candidate";
                 return Ok(None);
             };
@@ -661,6 +707,11 @@ impl BlockSeals {
             commit = phase.elapsed();
             let committed = committed?;
             outcome = "committed";
+            // Before the lock is released: the count reads this commit, which
+            // GolemDB can read only while it is the head.
+            if let Some(report) = winner_purged {
+                log_purge(store, height, committed, report);
+            }
             Ok(Some(committed))
         })();
         tracing::info!(
@@ -911,7 +962,7 @@ mod tests {
         let (store, seals) = adoptable();
         let branch = OwnedBranch::begin(&store).expect("begin");
         let sealed = seals
-            .seal(ExecutionKey::new(1, vec![]), branch)
+            .seal(ExecutionKey::new(1, vec![]), branch, None)
             .expect("seal");
 
         let writes = vec![
@@ -985,7 +1036,7 @@ mod tests {
         for _ in 0..2 {
             let branch = OwnedBranch::begin(&store).expect("begin");
             root = seals
-                .seal(ExecutionKey::new(1, vec![]), branch)
+                .seal(ExecutionKey::new(1, vec![]), branch, None)
                 .expect("seal")
                 .state_root;
         }
@@ -1027,7 +1078,7 @@ mod tests {
         let (store, seals) = adoptable();
         let winner = OwnedBranch::begin(&store).expect("begin");
         let root = seals
-            .seal(ExecutionKey::new(1, vec![]), winner)
+            .seal(ExecutionKey::new(1, vec![]), winner, None)
             .expect("seal")
             .state_root;
         // A write, so the loser's root differs from the winner's.
@@ -1042,7 +1093,7 @@ mod tests {
             .expect("write");
         let loser_id = loser.id();
         seals
-            .seal(ExecutionKey::new(1, vec![([0xaa; 20], 0)]), loser)
+            .seal(ExecutionKey::new(1, vec![([0xaa; 20], 0)]), loser, None)
             .expect("seal");
 
         let commit = seals
@@ -1061,7 +1112,7 @@ mod tests {
         let before = store.head();
         let branch = OwnedBranch::begin(&store).expect("begin");
         let sealed = seals
-            .seal(ExecutionKey::new(1, vec![]), branch)
+            .seal(ExecutionKey::new(1, vec![]), branch, None)
             .expect("seal");
         let mut other = sealed.state_root;
         other[0] ^= 1;
@@ -1084,7 +1135,7 @@ mod tests {
         for _ in 0..2 {
             let branch = OwnedBranch::begin(&store).expect("begin");
             let sealed = seals
-                .seal(ExecutionKey::new(1, vec![]), branch)
+                .seal(ExecutionKey::new(1, vec![]), branch, None)
                 .expect("seal");
             saves.push(
                 seals
@@ -1167,7 +1218,7 @@ mod tests {
 
             let branch = OwnedBranch::begin(&store).expect("begin");
             let sealed = seals
-                .seal(ExecutionKey::new(height, vec![]), branch)
+                .seal(ExecutionKey::new(height, vec![]), branch, None)
                 .expect("seal");
             seals
                 .adopt(&store, height, block_hash.0, sealed.state_root, &writes)

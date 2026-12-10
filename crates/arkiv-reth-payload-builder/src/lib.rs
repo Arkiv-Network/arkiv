@@ -803,7 +803,7 @@ mod tests {
 
         let branch = OwnedBranch::begin(&store).expect("open a branch");
         let sealed = seals
-            .seal(ExecutionKey::new(1, vec![]), branch)
+            .seal(ExecutionKey::new(1, vec![]), branch, None)
             .expect("seal");
         let root = B256::from(sealed.state_root);
         assert!(root_is_its_seal(&seals, &payload(root)));

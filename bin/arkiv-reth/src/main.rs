@@ -368,7 +368,7 @@ fn main() {
             (
                 EthEvmConfig::new_with_evm_factory(
                     spec.clone(),
-                    ArkivEvmFactory::new(factory_open(&spec), op_cost),
+                    ArkivEvmFactory::new(factory_open(&spec), op_cost).with_purge(spec.purge()),
                 ),
                 Arc::new(EthBeaconConsensus::new(spec)),
             )
@@ -393,6 +393,7 @@ fn main() {
                 store.clone(),
                 seals.clone(),
                 op_cost,
+                builder.config().chain.purge(),
                 arkiv_args.rpc_max_concurrent_requests,
             );
             // Spelt out rather than `.node(node)`: that convenience pins the

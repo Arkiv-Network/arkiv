@@ -14,7 +14,7 @@ use alloy_provider::{Provider, ProviderBuilder};
 use alloy_rpc_types::TransactionReceipt;
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::SolCall;
-use arkiv_bindings::{IEntityRegistry, Operation};
+use arkiv_bindings::{IEntityRegistry, Operation, PURGE_CALLER, protocol::purgeExpiredCall};
 use arkiv_reth_executor::ARKIV_ADDRESS;
 
 /// The gas + price every `execute` uses. Gas is set explicitly so the client
@@ -138,6 +138,38 @@ impl<P: Provider> ArkivClient<P> {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// The keys the producer's purge transaction in block `number` names. Every
+    /// block opens with one.
+    pub async fn purged_in_block(&self, number: u64) -> Vec<B256> {
+        let block = self
+            .provider
+            .get_block_by_number(number.into())
+            .full()
+            .await
+            .expect("eth_getBlockByNumber")
+            .unwrap_or_else(|| panic!("block {number} exists"));
+        let purge = block
+            .transactions
+            .txns()
+            .find(|transaction| transaction.inner.signer() == PURGE_CALLER)
+            .unwrap_or_else(|| panic!("block {number} has no purge transaction"));
+        let purge = purge.inner.inner();
+        let input = &purge
+            .as_eip1559()
+            .expect("the purge is an EIP-1559 transaction")
+            .tx()
+            .input;
+        let call = purgeExpiredCall::abi_decode(input).expect("purgeExpired calldata");
+        let receipt = self
+            .provider
+            .get_transaction_receipt(*purge.tx_hash())
+            .await
+            .expect("eth_getTransactionReceipt")
+            .expect("the purge transaction has a receipt");
+        assert!(receipt.status(), "the purge in block {number} failed");
+        call.entityKeys
     }
 
     /// The transaction hashes in block `number`, in order, or `None` if the node
