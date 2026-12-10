@@ -21,7 +21,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use eyre::{Result, WrapErr, bail, eyre};
-use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::{Archive, MAX_LINE_BYTES};
 
@@ -91,9 +94,6 @@ fn cap_part(path: &Path, max: u64) -> Result<usize> {
             match cap_line(&buf, max).map_err(|e| eyre!("line {line}: {e}"))? {
                 Some(new) => {
                     writer.write_all(new.as_bytes())?;
-                    if buf.ends_with(b"\n") {
-                        writer.write_all(b"\n")?;
-                    }
                     capped += 1;
                 }
                 None => writer.write_all(&buf)?,
@@ -113,44 +113,52 @@ fn cap_part(path: &Path, max: u64) -> Result<usize> {
 }
 
 /// The line `raw` with its `$expiresAt` capped at `max`, or `None` if it
-/// needs no change (a blank line, or an expiry at or below `max`).
+/// needs no change (a blank line, or an expiry at or below `max`). Only the
+/// value's own text is replaced: key order, spacing and the line break stay.
 fn cap_line(raw: &[u8], max: u64) -> Result<Option<String>> {
     if raw.trim_ascii().is_empty() {
         return Ok(None);
     }
-    let mut fields: Map<String, Value> =
-        serde_json::from_slice(raw).map_err(|e| eyre!("not a JSON object: {e}"))?;
-    let capped = match fields.get("$expiresAt") {
-        Some(Value::String(s)) => match s.parse::<u64>() {
-            Ok(at) if at > max => Value::String(max.to_string()),
+    let line = std::str::from_utf8(raw).map_err(|e| eyre!("not UTF-8: {e}"))?;
+    let fields: BTreeMap<String, &RawValue> =
+        serde_json::from_str(line).map_err(|e| eyre!("not a JSON object: {e}"))?;
+    let value = fields
+        .get("$expiresAt")
+        .ok_or_else(|| eyre!("missing field \"$expiresAt\""))?
+        .get();
+    let capped = match serde_json::from_str(value)? {
+        Value::String(s) => match s.parse::<u64>() {
+            Ok(at) if at > max => format!("\"{max}\""),
             Ok(_) => return Ok(None),
             Err(_) => bail!("\"$expiresAt\" is not a number: {s:?}"),
         },
-        Some(Value::Number(n)) => match n.as_u64() {
-            Some(at) if at > max => Value::from(max),
+        Value::Number(n) => match n.as_u64() {
+            Some(at) if at > max => max.to_string(),
             Some(_) => return Ok(None),
             None => bail!("\"$expiresAt\" is not a number: {n}"),
         },
-        Some(v) => bail!("\"$expiresAt\" is not a number: {v}"),
-        None => bail!("missing field \"$expiresAt\""),
+        v => bail!("\"$expiresAt\" is not a number: {v}"),
     };
-    fields.insert("$expiresAt".to_owned(), capped);
-    Ok(Some(
-        serde_json::to_string(&fields).expect("JSON serializes"),
-    ))
+    // `value` borrows from `line`: its exact span in it.
+    let at = value.as_ptr() as usize - line.as_ptr() as usize;
+    Ok(Some(format!(
+        "{}{capped}{}",
+        &line[..at],
+        &line[at + value.len()..]
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Over the cap is capped, keeping string or number; the rest, blank
-    /// lines included, is kept byte for byte; an untouched part is not
+    /// Over the cap is capped, keeping string or number, key order and
+    /// spacing; the rest, blank lines included, is kept byte for byte; an untouched part is not
     /// rewritten.
     #[test]
     fn caps_only_what_is_over() {
         let dir = tempfile::tempdir().unwrap();
-        let over = "{\"$expiresAt\":\"900\",\"kind\":\"str:a\"}\n\n{ \"$expiresAt\": 10 }\n{\"$expiresAt\":901}";
+        let over = "{\"kind\":\"str:a\", \"$expiresAt\" : \"900\",\"z\":\"str:$expiresAt\"}\n\n{ \"$expiresAt\": 10 }\n{\"$expiresAt\":901}";
         let under = "{\"$expiresAt\": 5}\n";
         std::fs::write(dir.path().join("a.jsonl"), over).unwrap();
         std::fs::write(dir.path().join("b.jsonl"), under).unwrap();
@@ -165,7 +173,7 @@ mod tests {
         assert_eq!(capped, vec![(dir.path().join("a.jsonl"), 2)]);
         assert_eq!(
             std::fs::read_to_string(dir.path().join("a.jsonl")).unwrap(),
-            "{\"$expiresAt\":\"100\",\"kind\":\"str:a\"}\n\n{ \"$expiresAt\": 10 }\n{\"$expiresAt\":100}"
+            "{\"kind\":\"str:a\", \"$expiresAt\" : \"100\",\"z\":\"str:$expiresAt\"}\n\n{ \"$expiresAt\": 10 }\n{\"$expiresAt\":100}"
         );
         assert_eq!(
             std::fs::read_to_string(dir.path().join("b.jsonl")).unwrap(),

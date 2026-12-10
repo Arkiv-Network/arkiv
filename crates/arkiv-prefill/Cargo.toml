@@ -14,7 +14,8 @@ arkiv-bindings.workspace = true
 # `Keccak256`, the archive hash.
 alloy-primitives.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# `raw_value`: the cap rewrites only `$expiresAt`'s own text.
+serde_json = { workspace = true, features = ["raw_value"] }
 eyre.workspace = true
 base64 = "0.22"
 # The writer runs every entity through the executor, on the store's own view,
