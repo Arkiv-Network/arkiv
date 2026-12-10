@@ -94,13 +94,15 @@ use alloy_primitives::{B256, Keccak256};
 use eyre::{Result, WrapErr, ensure};
 use serde::Deserialize;
 
+mod cap;
 mod finalize;
 mod reader;
 mod run;
 #[cfg(test)]
 mod testkit;
 mod writer;
-pub use finalize::{Finalized, finalize, set_prefilled_root};
+pub use cap::cap_expiry;
+pub use finalize::{Finalized, clear_prefilled_root, finalize, set_prefilled_root};
 pub use reader::{Entities, MAX_LINE_BYTES};
 pub use run::{Prefill, Ran, run};
 pub use writer::{Written, write_archive};

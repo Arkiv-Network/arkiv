@@ -7,6 +7,13 @@
 //! arkiv-reth node    --chain genesis.json                                  # block 1 onwards
 //! ```
 //!
+//! Before all that, `--max-lifetime N` caps every entity's `$expiresAt` at
+//! block `N`, rewriting the archives' parts in place:
+//!
+//! ```text
+//! arkiv-reth prefill --chain genesis.json --archives set.json --max-lifetime 7884000
+//! ```
+//!
 //! The store is GolemDB's directory, `--store` or `ARKIV_STORE_PATH` as for the
 //! node, opened with the same settings from the genesis file, so the roots the
 //! node later checks are the roots written here.
@@ -18,7 +25,9 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use arkiv_prefill::{Prefill, finalize, open_set, run, set_prefilled_root};
+use arkiv_prefill::{
+    Prefill, cap_expiry, clear_prefilled_root, finalize, open_set, run, set_prefilled_root,
+};
 use arkiv_reth_chainspec::{ArkivChainSpec, ArkivChainSpecParser};
 use arkiv_reth_statemanager::{GenesisAccount, HostStore, StoreState, classify};
 use clap::Parser;
@@ -42,9 +51,21 @@ pub(crate) struct PrefillCommand {
     /// Commit block 0 instead of archives. Only once every archive is in.
     #[arg(long)]
     finalize: bool,
+    /// Cap every entity's `$expiresAt` at this block, rewriting the parts in
+    /// place, instead of prefilling. Prefilled entities live from block 0, so
+    /// this is their longest lifetime. If a part changes, a
+    /// `prefilledBlockZeroStateRoot` in the genesis file is removed: the
+    /// archives must be prefilled again, into an empty store.
+    #[arg(long, value_name = "BLOCKS", conflicts_with = "finalize")]
+    max_lifetime: Option<u64>,
     /// GolemDB's directory, as the node takes it.
-    #[arg(long, env = "ARKIV_STORE_PATH", value_name = "DIR")]
-    store: OsString,
+    #[arg(
+        long,
+        env = "ARKIV_STORE_PATH",
+        value_name = "DIR",
+        required_unless_present = "max_lifetime"
+    )]
+    store: Option<OsString>,
 }
 
 /// Run `arkiv-reth prefill` with `args`, the words after `prefill`.
@@ -64,7 +85,10 @@ impl PrefillCommand {
         let spec = ArkivChainSpecParser::parse(&text)
             .wrap_err_with(|| format!("parse the genesis file {chain}"))?;
         let archives = open_set(&self.archives)?;
-        let store = crate::open_store(&spec, Some(self.store.clone()), None)?;
+        if let Some(max) = self.max_lifetime {
+            return self.cap(out, &text, &archives, max);
+        }
+        let store = crate::open_store(&spec, self.store.clone(), None)?;
         let count = match archives.len() {
             1 => "1 archive".to_owned(),
             n => format!("{n} archives"),
@@ -80,6 +104,37 @@ impl PrefillCommand {
         } else {
             self.run(out, &spec, &store, &archives)
         }
+    }
+
+    fn cap(
+        &self,
+        out: &mut impl std::io::Write,
+        text: &str,
+        archives: &[arkiv_prefill::Archive],
+        max: u64,
+    ) -> eyre::Result<()> {
+        let capped = cap_expiry(archives, max)?;
+        if capped.is_empty() {
+            writeln!(out, "every entity expires by block {max}; nothing changed")?;
+            return Ok(());
+        }
+        for (part, n) in &capped {
+            writeln!(out, "{}  {n} capped at block {max}", part.display())?;
+        }
+        let chain = self.chain.display();
+        if let Some(text) = clear_prefilled_root(text)? {
+            replace(&self.chain, &text)?;
+            writeln!(
+                out,
+                "removed config.arkiv.prefilledBlockZeroStateRoot from {chain}: it was for the \
+                 old archives"
+            )?;
+        }
+        writeln!(
+            out,
+            "Prefill into an empty store, then --finalize, for the new block 0."
+        )?;
+        Ok(())
     }
 
     fn run(
@@ -280,7 +335,8 @@ mod tests {
                 chain: self.path("genesis.json"),
                 archives: self.path("set.json"),
                 finalize,
-                store: self.path(store).into_os_string(),
+                max_lifetime: None,
+                store: Some(self.path(store).into_os_string()),
             }
         }
 
@@ -408,6 +464,62 @@ mod tests {
         let printed = setup.run("audit", true).unwrap();
         assert!(printed.contains("it matches"), "{printed}");
         assert_eq!(setup.genesis(), published, "the file is not rewritten");
+    }
+
+    /// Capping after a finalize rewrites the over-long entity, drops the stale
+    /// root, and a fresh prefill finalizes to a new block 0 the node accepts.
+    #[test]
+    fn max_lifetime_caps_expiries_and_block_zero_is_recomputed() {
+        let setup = Setup::new();
+        setup.run("golemdb", false).unwrap();
+        setup.run("golemdb", true).unwrap();
+        let old = NodeChainSpecParser::parse(&setup.genesis())
+            .unwrap()
+            .genesis_hash();
+
+        let cap = |max| {
+            let mut out = Vec::new();
+            PrefillCommand {
+                max_lifetime: Some(max),
+                store: None,
+                ..setup.command("unused", false)
+            }
+            .execute(&mut out)
+            .unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let printed = cap(5000);
+        assert!(printed.contains("nothing changed"), "{printed}");
+        let printed = cap(4000);
+        assert!(
+            printed.contains("A0/p.jsonl  2 capped at block 4000"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("removed config.arkiv.prefilledBlockZeroStateRoot"),
+            "{printed}"
+        );
+        assert!(!setup.genesis().contains("prefilledBlockZeroStateRoot"));
+        let part = std::fs::read_to_string(setup.path("A1/p.jsonl")).unwrap();
+        assert!(part.contains(r#""$expiresAt":4000"#), "{part}");
+        assert!(!part.contains("5000"), "{part}");
+
+        setup.run("fresh", false).unwrap();
+        setup.run("fresh", true).unwrap();
+        let node = NodeChainSpecParser::parse(&setup.genesis()).unwrap();
+        assert_ne!(node.genesis_hash(), old);
+        let store =
+            crate::open_store(&node, Some(setup.path("fresh").into_os_string()), None).unwrap();
+        assert_eq!(
+            prepare_genesis(
+                &store,
+                node.genesis_hash().0,
+                Some(node.prefill_genesis_hash().0),
+                []
+            )
+            .unwrap(),
+            None
+        );
     }
 
     /// The genesis file is replaced whole: nothing is left beside it.
