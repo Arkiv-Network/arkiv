@@ -17,6 +17,7 @@ pub mod entity_records;
 pub mod execution;
 pub mod gas;
 pub mod primitives;
+pub mod purge;
 pub mod query;
 pub mod rpc;
 pub mod statemanager;

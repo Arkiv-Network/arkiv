@@ -2810,8 +2810,8 @@ async fn builder_gaslimit_overrides_the_genesis_file() {
     assert_eq!(limits[2..], [TARGET; 5], "the chain holds the flag's limit");
 }
 
-/// A GolemDB chain whose genesis file lacks a usable `config.arkiv.golemdb`
-/// stops at startup, with the reason.
+/// A GolemDB chain whose genesis file lacks a usable `config.arkiv.golemdb`,
+/// or names a purge the node cannot run, stops at startup, with the reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bad_arkiv_section_stops_the_node() {
     let mut top_level = genesis_json();
@@ -2829,6 +2829,13 @@ async fn a_bad_arkiv_section_stops_the_node() {
     segments["config"]["arkiv"] = arkiv_section("keccak-256");
     segments["config"]["arkiv"]["golemdb"]["immutable_data"] =
         serde_json::json!({ "shard_span": 1, "segments": [] });
+    let mut unknown_strategy = genesis_json();
+    unknown_strategy["config"]["arkiv"] = arkiv_section("keccak-256");
+    unknown_strategy["config"]["arkiv"]["purge"] =
+        serde_json::json!({ "strategy": "sweep", "work_limit": 1 });
+    let mut no_work_limit = genesis_json();
+    no_work_limit["config"]["arkiv"] = arkiv_section("keccak-256");
+    no_work_limit["config"]["arkiv"]["purge"] = serde_json::json!({ "strategy": "creation_order" });
     for (genesis, expected) in [
         (genesis_json(), "no config.arkiv.golemdb"),
         (top_level, "no config.arkiv.golemdb"),
@@ -2839,6 +2846,11 @@ async fn a_bad_arkiv_section_stops_the_node() {
             "config.arkiv.golemdb.metering: Zero(\"host.arkiv.max_lifetime\")",
         ),
         (segments, "the node declares its own segments"),
+        (
+            unknown_strategy,
+            "unknown variant `sweep`, expected `creation_order`",
+        ),
+        (no_work_limit, "missing field `work_limit`"),
     ] {
         let genesis_path = genesis_file(&genesis);
         let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))
