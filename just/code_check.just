@@ -24,6 +24,11 @@ check_code: (fmt "--check") clippy
 udeps *args:
   cargo +{{udeps_toolchain}} udeps {{locked}} {{args}}
 
+# Checks dependency licenses, bans and sources against deny.toml
+[group('code_check')]
+deny *args:
+  cargo deny {{locked}} check licenses bans sources {{args}}
+
 # Formats the Python helper scripts with black; `just fmt_py --check --diff` only checks them
 [group('code_check')]
 fmt_py *args:

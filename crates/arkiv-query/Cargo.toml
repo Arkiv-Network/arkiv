@@ -19,3 +19,8 @@ arkiv-interfaces.workspace = true
 # this crate buildable for `no_std` targets on its own; the version tracks the
 # workspace pin.
 alloy-primitives = { version = "1.6", default-features = false }
+
+# Exempts the direct alloy-primitives declaration above from deny.toml's rule
+# that shared dependencies come from [workspace.dependencies].
+[package.metadata.cargo-deny]
+workspace-duplicates = ["alloy-primitives"]
