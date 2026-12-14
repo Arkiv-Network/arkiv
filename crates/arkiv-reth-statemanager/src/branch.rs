@@ -63,11 +63,9 @@ impl Drop for OwnedBranch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arkiv_interfaces::store::reference::MemStore;
-    use std::sync::Arc;
 
     fn store() -> HostStore {
-        let store: HostStore = Arc::new(MemStore::new());
+        let store = crate::testkit::memory_golemdb();
         store
             .commit_tagged(store.begin(None).expect("begin"), [0; 32])
             .expect("tag genesis");

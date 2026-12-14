@@ -24,6 +24,8 @@ pub mod overlay;
 pub mod persistence;
 pub mod provider;
 pub mod segments;
+#[cfg(test)]
+mod testkit;
 
 pub use accounts::{BalanceAccess, NonceAccess};
 pub use branch::OwnedBranch;

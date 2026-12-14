@@ -33,7 +33,7 @@ eyre.workspace = true
 arkiv-reth-statemanager.workspace = true
 
 [dev-dependencies]
-# `MemStore`, the in-memory reference store.
-arkiv-interfaces = { workspace = true, features = ["conformance"] }
+# GolemDB in memory, the store the tests run on.
+arkiv-golemdb.workspace = true
 # `ChainInfo`, which the test chain's `BlockNumReader` returns.
 reth-chainspec.workspace = true

@@ -35,4 +35,3 @@ metrics-util.workspace = true
 arkiv-golemdb-state.workspace = true
 # In-memory GolemDB, the store the node runs on, for the executor's tests.
 arkiv-golemdb.workspace = true
-arkiv-interfaces = { workspace = true, features = ["conformance"] }

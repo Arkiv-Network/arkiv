@@ -1738,6 +1738,7 @@ dependencies = [
  "alloy-consensus",
  "alloy-eips",
  "alloy-primitives",
+ "arkiv-golemdb",
  "arkiv-interfaces",
  "arkiv-query",
  "arkiv-reth-statemanager",

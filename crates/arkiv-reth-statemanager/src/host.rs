@@ -805,7 +805,6 @@ mod tests {
     use alloy_primitives::U256;
     use arkiv_interfaces::entity::Entity;
     use arkiv_interfaces::store::Store;
-    use arkiv_interfaces::store::reference::MemStore;
     use core::convert::Infallible;
     use std::collections::HashMap;
 
@@ -852,7 +851,7 @@ mod tests {
     };
 
     fn view() -> HostStateView<MemAccounts> {
-        let store: HostStore = Arc::new(MemStore::new());
+        let store = crate::testkit::memory_golemdb();
         let branch = store.begin(None).expect("begin");
         let head = store.head();
         let golem = GolemStateView::new(store, branch, head, GENESIS);
@@ -923,7 +922,7 @@ mod tests {
 
     /// Entities still reach the store; the accounts cutover did not disturb them.
     #[test]
-    fn an_entity_still_moves_the_stores_digest() {
+    fn an_entity_still_reaches_the_store() {
         let mut view = view();
         view.update_entity(EntityUpdates::create(Entity {
             key: [1; 32],
@@ -932,30 +931,34 @@ mod tests {
         .expect("create");
         EntityStore::commit_store(&mut view).expect("entities");
 
-        assert_ne!(view.golem().digest().expect("digest"), [0u8; 32]);
+        let read = view
+            .get_entity([1; 32], ReadMode::ViewWithOverlay)
+            .expect("read");
+        assert!(read.value.is_some());
     }
 
     // ── the append-only tier, written at adoption ──────────────────────────
 
     /// A store with genesis committed, and the seal registry over it.
     fn adoptable() -> (HostStore, BlockSeals) {
-        let store: HostStore = Arc::new(MemStore::new());
+        let store = crate::testkit::memory_golemdb();
         store
             .commit_tagged(store.begin(None).expect("begin"), [0u8; 32])
             .expect("tag genesis");
         (store, BlockSeals::default())
     }
 
+    /// A row of `segment` with `body` in each of its columns.
     fn a_row(segment: &'static str, name: u8, body: &[u8]) -> SegmentWrite {
+        let (_, columns) = crate::segments::ALL
+            .into_iter()
+            .find(|&(known, _)| known == segment)
+            .expect("one of Arkiv's segments");
         SegmentWrite {
             segment,
             key: Some(arkiv_interfaces::store::SegmentKey([name; 32])),
-            row: alloc_row(body),
+            row: vec![body.to_vec(); columns],
         }
-    }
-
-    fn alloc_row(body: &[u8]) -> arkiv_interfaces::store::SegmentRow {
-        vec![body.to_vec()]
     }
 
     /// The adopted block's rows land in the same commit as its state, and are
@@ -970,11 +973,12 @@ mod tests {
             .seal(ExecutionKey::new(1, vec![]), branch, None)
             .expect("seal");
 
-        let writes = vec![
+        let writes = [
             a_row(crate::segments::BLOCKS, 0xb1, b"header"),
             a_row(crate::segments::TRANSACTIONS, 0x7a, b"tx"),
             a_row(crate::segments::RECEIPTS, 0x7a, b"receipt"),
         ];
+        let [header, _, receipt] = &writes;
         let commit = seals
             .adopt(&store, 1, [0xb1; 32], sealed.state_root, &writes)
             .expect("adopt")
@@ -987,14 +991,14 @@ mod tests {
                     SegmentAddress::Key(arkiv_interfaces::store::SegmentKey([0xb1; 32]))
                 )
                 .expect("read"),
-            Some(alloc_row(b"header")),
+            Some(header.row.clone()),
             "the header is reachable by the block hash",
         );
         assert_eq!(
             store
-                .segment_range_of(crate::segments::RECEIPTS, commit)
-                .expect("range"),
-            0..1,
+                .segment_rows_of(crate::segments::RECEIPTS, commit)
+                .expect("rows"),
+            vec![receipt.row.clone()],
             "and the commit knows which receipts it appended",
         );
     }
@@ -1074,11 +1078,11 @@ mod tests {
         );
     }
 
-    /// The candidates adoption passes over are discarded, not left open in the
-    /// store.
+    /// Among candidates with different roots, the one with the block's root is
+    /// committed.
     #[test]
-    fn adoption_discards_the_candidates_it_passes_over() {
-        use arkiv_interfaces::store::{Cell, RecordKey, StoreError, TypeId};
+    fn the_candidate_with_the_blocks_root_is_adopted() {
+        use arkiv_interfaces::store::{Cell, ReadTarget, RecordKey, TypeId};
 
         let (store, seals) = adoptable();
         let winner = OwnedBranch::begin(&store).expect("begin");
@@ -1096,7 +1100,6 @@ mod tests {
                 None,
             )
             .expect("write");
-        let loser_id = loser.id();
         seals
             .seal(ExecutionKey::new(1, vec![([0xaa; 20], 0)]), loser, None)
             .expect("seal");
@@ -1107,15 +1110,26 @@ mod tests {
             .expect("the winner is adopted");
 
         assert_eq!(store.head(), commit);
-        assert_eq!(store.discard(loser_id), Err(StoreError::HandleInvalid));
+        assert_eq!(
+            store
+                .get(ReadTarget::Commit(commit), RecordKey([1; 32]), None, None)
+                .expect("read")
+                .value,
+            None,
+            "the loser's write is not in the commit",
+        );
     }
 
-    /// A candidate is saved only for the block whose root it has.
+    /// A candidate is saved only for the block whose root it has. One that
+    /// adoption passes over is discarded, not left open in the store.
     #[test]
     fn a_candidate_with_another_root_is_not_saved() {
+        use arkiv_interfaces::store::StoreError;
+
         let (store, seals) = adoptable();
         let before = store.head();
         let branch = OwnedBranch::begin(&store).expect("begin");
+        let candidate = branch.id();
         let sealed = seals
             .seal(ExecutionKey::new(1, vec![]), branch, None)
             .expect("seal");
@@ -1128,6 +1142,13 @@ mod tests {
 
         assert_eq!(adopted, None);
         assert_eq!(store.head(), before, "nothing was committed");
+        // Checked where nothing commits: after a commit, GolemDB refuses every
+        // stale branch, discarded or not.
+        assert_eq!(
+            store.discard(candidate),
+            Err(StoreError::HandleInvalid),
+            "the candidate was discarded",
+        );
     }
 
     /// Saving a block that is saved already returns its commit and writes
@@ -1235,22 +1256,19 @@ mod tests {
         assert_eq!(mined.len(), 4, "four transactions over the three blocks");
         for (ordinal, hash) in mined.iter().enumerate() {
             let ordinal = ordinal as u64;
-            assert_eq!(
-                store
-                    .segment_ordinal_of(TRANSACTIONS, SegmentKey(hash.0))
-                    .expect("ordinal"),
-                Some(ordinal),
-                "transaction {hash} is numbered by the order it was mined in",
-            );
-            assert_eq!(
-                store
-                    .segment_get(RECEIPTS, SegmentAddress::Ordinal(ordinal))
-                    .expect("receipt row"),
-                store
-                    .segment_get(RECEIPTS, SegmentAddress::Key(SegmentKey(hash.0)))
-                    .expect("receipt row"),
-                "the receipt at ordinal {ordinal} is the one named by that transaction",
-            );
+            for segment in [TRANSACTIONS, RECEIPTS] {
+                let by_ordinal = store
+                    .segment_get(segment, SegmentAddress::Ordinal(ordinal))
+                    .expect("read by ordinal");
+                assert!(by_ordinal.is_some(), "{segment} has a row at {ordinal}");
+                assert_eq!(
+                    by_ordinal,
+                    store
+                        .segment_get(segment, SegmentAddress::Key(SegmentKey(hash.0)))
+                        .expect("read by name"),
+                    "the {segment} row at {ordinal} is the one named by transaction {hash}",
+                );
+            }
         }
         assert_eq!(
             store

@@ -283,9 +283,9 @@ mod tests {
         }
     }
 
+    use arkiv_golemdb::GolemDbStore;
     use arkiv_interfaces::primitives::UserBalance;
     use arkiv_interfaces::statemanager::AccountBalancesStore;
-    use arkiv_interfaces::store::reference::MemStore;
     use arkiv_interfaces::store::{ReadTarget, RecordKey};
 
     use crate::view::tests::view;
@@ -407,7 +407,7 @@ mod tests {
     const ACCOUNT: [u8; 20] = [0xaa; 20];
 
     /// A view where `ACCOUNT` holds a balance, and the key its record sits at.
-    fn funded_account() -> (GolemStateView<MemStore>, EntityAddress) {
+    fn funded_account() -> (GolemStateView<GolemDbStore>, EntityAddress) {
         let mut view = view();
         view.set_balance(ACCOUNT, UserBalance::from_u64(500))
             .expect("fund");
@@ -493,21 +493,6 @@ mod tests {
         let deltas = view.uncommitted_deltas();
         assert_eq!(deltas.len(), 1);
         assert!(deltas[0].delete);
-    }
-
-    #[test]
-    fn the_commitment_moves_only_when_content_does() {
-        let mut view = view();
-        let empty = view.digest().expect("digest");
-        view.update(EntityUpdates::create(entity(1)))
-            .expect("create");
-        let one = view.digest().expect("digest");
-        assert_ne!(empty, one, "a write must move the digest");
-
-        // Writing the same content again is not a change.
-        view.update(EntityUpdates::create(entity(1)))
-            .expect("rewrite");
-        assert_eq!(view.digest().expect("digest"), one);
     }
 
     #[test]

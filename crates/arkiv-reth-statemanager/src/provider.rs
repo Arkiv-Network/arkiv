@@ -198,12 +198,11 @@ fn nonce_of(record: &Record) -> Result<u64, AccountReadError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HostStore;
     use arkiv_interfaces::primitives::UserBalance;
     use arkiv_interfaces::statemanager::{
         AccountBalancesStore, AccountNoncesStore, BlockRef, EntityCreationNoncesStore,
     };
-    use arkiv_interfaces::store::reference::MemStore;
-    use std::sync::Arc;
 
     const ALICE: Address = Address::repeat_byte(0xaa);
     const GENESIS: BlockRef = BlockRef {
@@ -213,9 +212,9 @@ mod tests {
 
     /// Write through a view, commit, and read back at that commit.
     fn committed(
-        write: impl FnOnce(&mut arkiv_golemdb_state::GolemStateView<Arc<MemStore>>),
-    ) -> GolemAccounts<Arc<MemStore>> {
-        let store = Arc::new(MemStore::new());
+        write: impl FnOnce(&mut arkiv_golemdb_state::GolemStateView<HostStore>),
+    ) -> GolemAccounts<HostStore> {
+        let store = crate::testkit::memory_golemdb();
         let branch = store.begin(None).expect("begin");
         let mut view =
             arkiv_golemdb_state::GolemStateView::new(store.clone(), branch, store.head(), GENESIS);

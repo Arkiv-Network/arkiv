@@ -337,14 +337,12 @@ pub fn classify(store: &HostStore, genesis_hash: [u8; 32]) -> eyre::Result<Store
 mod tests {
     use super::*;
     use crate::GolemAccounts;
-    use arkiv_interfaces::store::reference::MemStore;
-    use std::sync::Arc;
 
     const ALICE: Address = Address::repeat_byte(0xaa);
     const HASH: [u8; 32] = [7; 32];
 
     fn store() -> HostStore {
-        Arc::new(MemStore::new())
+        crate::testkit::memory_golemdb()
     }
 
     fn alice(balance: u64) -> Vec<GenesisAccount> {
@@ -473,15 +471,13 @@ mod root_tests {
     use super::*;
     use arkiv_interfaces::primitives::UserBalance;
     use arkiv_interfaces::statemanager::{AccountBalancesStore, ReadMode};
-    use arkiv_interfaces::store::reference::MemStore;
-    use std::sync::Arc;
 
     /// The header is going to carry `SealedCommit.state_root`, so moving a
     /// balance has to move that root. If it does not, every block advertises
     /// the same root and the field says nothing about the state behind it.
     #[test]
     fn a_balance_change_moves_the_sealed_state_root() {
-        let store: HostStore = Arc::new(MemStore::new());
+        let store = crate::testkit::memory_golemdb();
         seed_genesis(
             &store,
             [9; 32],
@@ -526,48 +522,13 @@ mod root_tests {
 }
 
 #[cfg(test)]
-#[allow(clippy::arc_with_non_send_sync)] // MemStore is a RefCell; see its docs.
 mod classify_tests {
     use super::*;
     use arkiv_golemdb_state::prefill;
-    use arkiv_interfaces::store::reference::MemStore;
-    use std::sync::Arc;
 
     /// This chain's block 0, and another chain's.
     const OURS: [u8; 32] = [7; 32];
     const OTHER: [u8; 32] = [8; 32];
-
-    fn memstore() -> HostStore {
-        Arc::new(MemStore::new())
-    }
-
-    /// GolemDB in memory, with Arkiv's limits.
-    fn golemdb() -> HostStore {
-        use arkiv_interfaces::constants::{
-            MAX_ATTRIBUTE_NAME_BYTES, MAX_BYTES_VALUE_LEN, MAX_STR_BYTES,
-        };
-        use arkiv_interfaces::entity_records::{MAX_RECORD_CELLS, MAX_RECORD_INDEXED_CELLS};
-        let limit = |bytes: usize| u32::try_from(bytes).unwrap();
-        let config = arkiv_golemdb::GolemDbConfig {
-            host_schemas: vec![],
-            genesis: arkiv_golemdb::Genesis::new(
-                arkiv_golemdb::HashAlgorithm::Keccak256,
-                arkiv_golemdb::CellLimits {
-                    max_cell_name_len: limit(MAX_ATTRIBUTE_NAME_BYTES),
-                    max_str_len: limit(MAX_STR_BYTES),
-                    max_bytes_len: limit(MAX_BYTES_VALUE_LEN),
-                },
-                arkiv_golemdb::RecordLimits {
-                    max_cells: MAX_RECORD_CELLS as u64,
-                    max_indexed_cells: MAX_RECORD_INDEXED_CELLS as u64,
-                },
-                None,
-                arkiv_golemdb::PricingConfig::zero(),
-            ),
-            segments: vec![],
-        };
-        Arc::new(arkiv_golemdb::GolemDbStore::open_memory(&config).unwrap())
-    }
 
     /// One commit that writes a fresh account record: what any block does.
     fn commit_something(store: &HostStore, tag: Option<[u8; 32]>) {
@@ -607,10 +568,11 @@ mod classify_tests {
     /// A named example store: how to build it, and the state it is in.
     type Case<'a> = (&'a str, &'a dyn Fn(&HostStore), StoreState);
 
-    /// Every example store from #319, on `store`.
-    fn check_every_state(store: fn() -> HostStore) {
+    /// Every example store from #319.
+    #[test]
+    fn every_state_is_classified() {
         let state = |build: &dyn Fn(&HostStore)| {
-            let store = store();
+            let store = crate::testkit::memory_golemdb();
             build(&store);
             classify(&store, OURS).unwrap()
         };
@@ -737,16 +699,6 @@ mod classify_tests {
         }
     }
 
-    #[test]
-    fn every_state_on_memstore() {
-        check_every_state(memstore);
-    }
-
-    #[test]
-    fn every_state_on_golemdb() {
-        check_every_state(golemdb);
-    }
-
     /// What starting the node on each kind of store does. `PREFILLED` is a
     /// genesis file with `prefilledBlockZeroStateRoot`, whose prefill hash is
     /// the one [`prefill`] records; `PLAIN` is one without the field.
@@ -762,7 +714,7 @@ mod classify_tests {
             }]
         };
         let refused = |build: &dyn Fn(&HostStore), prefill, expected: &str| {
-            let store = memstore();
+            let store = crate::testkit::memory_golemdb();
             build(&store);
             let head = store.head();
             let error = prepare_genesis(&store, OURS, prefill, alice())
@@ -833,7 +785,7 @@ mod classify_tests {
 
         // A fresh store of a chain without prefill gets its genesis commit, as
         // before; a restart then leaves it alone.
-        let store = memstore();
+        let store = crate::testkit::memory_golemdb();
         let commit = prepare_genesis(&store, OURS, PLAIN, alice()).unwrap();
         assert_eq!(store.commit_by_tag(OURS).unwrap(), commit);
         assert_eq!(
@@ -844,7 +796,7 @@ mod classify_tests {
         assert_eq!(store.head(), commit.unwrap(), "the restart wrote nothing");
 
         // A finalized prefill starts under the genesis file it ran with.
-        let store = memstore();
+        let store = crate::testkit::memory_golemdb();
         finalized(&store);
         let head = store.head();
         assert_eq!(

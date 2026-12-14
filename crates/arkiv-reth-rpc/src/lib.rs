@@ -608,7 +608,6 @@ mod tests {
 
     use arkiv_interfaces::entity::Entity;
     use arkiv_interfaces::entity_records;
-    use arkiv_interfaces::store::reference::MemStore;
     use arkiv_interfaces::store::{RecordKey, Store};
     use arkiv_reth_statemanager::{ExecutionKey, OwnedBranch};
     use reth_storage_api::BlockHashReader;
@@ -682,6 +681,34 @@ mod tests {
         }
     }
 
+    /// A fresh GolemDB in memory, with Arkiv's limits and no prices.
+    fn memory_golemdb() -> HostStore {
+        use arkiv_interfaces::constants::{
+            MAX_ATTRIBUTE_NAME_BYTES, MAX_BYTES_VALUE_LEN, MAX_STR_BYTES,
+        };
+        use arkiv_interfaces::entity_records::{MAX_RECORD_CELLS, MAX_RECORD_INDEXED_CELLS};
+        let limit = |bytes: usize| u32::try_from(bytes).unwrap();
+        let config = arkiv_golemdb::GolemDbConfig {
+            host_schemas: vec![],
+            genesis: arkiv_golemdb::Genesis::new(
+                arkiv_golemdb::HashAlgorithm::Keccak256,
+                arkiv_golemdb::CellLimits {
+                    max_cell_name_len: limit(MAX_ATTRIBUTE_NAME_BYTES),
+                    max_str_len: limit(MAX_STR_BYTES),
+                    max_bytes_len: limit(MAX_BYTES_VALUE_LEN),
+                },
+                arkiv_golemdb::RecordLimits {
+                    max_cells: MAX_RECORD_CELLS as u64,
+                    max_indexed_cells: MAX_RECORD_INDEXED_CELLS as u64,
+                },
+                None,
+                arkiv_golemdb::PricingConfig::zero(),
+            ),
+            segments: vec![],
+        };
+        Arc::new(arkiv_golemdb::GolemDbStore::open_memory(&config).unwrap())
+    }
+
     /// A node between reth making block 2 canonical and adoption committing
     /// it. The store holds blocks 0 and 1. Block 2 created [`ENTITY`] and is
     /// sealed, and reth already reports it as the head and serves its receipt.
@@ -695,7 +722,7 @@ mod tests {
 
     impl BeforeAdoption {
         fn new() -> Self {
-            let store: HostStore = Arc::new(MemStore::new());
+            let store = memory_golemdb();
             for n in 0..=1 {
                 let branch = store.begin(None).expect("begin");
                 store.commit_tagged(branch, hash(n).0).expect("commit");
