@@ -437,8 +437,8 @@ impl<P: Provider> ArkivClient<P> {
             .map_err(|e| eyre::eyre!("{e}"))
     }
 
-    /// `arkiv_getEntityCount` — optional query filter (default `$all`) and block
-    /// (default the tip). Answers a bare number.
+    /// `arkiv_getEntityCount` — optional query filter (default every entity) and
+    /// block (default the tip). Answers a bare number.
     pub async fn entity_count(&self, query: Option<&str>, block: Option<u64>) -> u64 {
         let mut request = serde_json::json!({});
         if let Some(query) = query {

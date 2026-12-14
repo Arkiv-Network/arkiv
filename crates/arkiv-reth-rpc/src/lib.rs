@@ -366,13 +366,9 @@ where
     )
 }
 
-/// Parse `q`, evaluate it against the index (at the tip or as of
-/// `options.atBlock`), and read the matched entities back.
-///
-/// One snapshot backs both stores: the index's `evaluate` resolves the query to
-/// a page of keys, then the same snapshot is recovered (`into_backend`) and
-/// reused to read those entities' full bytes — so the keys and the entities are
-/// read from a single consistent state.
+/// Parse `q` and read one page of the entities it matches, at the tip or as of
+/// `options.atBlock`. The store answers the query and returns the entities in
+/// one read, so both come from the same state.
 ///
 /// The query is bounded to entities still live at that block — see [`live_at`]
 /// — and its matches come in the order its `ORDER BY` asks for.
@@ -459,13 +455,11 @@ where
     )
 }
 
-/// Count the entities matching `request.query` (default `$all`), at the tip or as
-/// of `request.block`.
+/// Count the entities matching `request.query` (every entity when it is absent),
+/// at the tip or as of `request.block`.
 ///
-/// The count is the full match-set cardinality
-/// ([`entities_scanned`](QueryStats::entities_scanned)), independent of paging, so a
-/// one-key page is enough to read it. Past-BTL entities are excluded — see
-/// [`live_at`].
+/// The store counts the whole match set, independent of paging. Past-BTL
+/// entities are excluded — see [`live_at`].
 fn entity_count<Provider>(
     provider: &Provider,
     store: &HostStore,

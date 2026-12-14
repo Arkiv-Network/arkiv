@@ -9,16 +9,12 @@
 use crate::entity::Attribute;
 use crate::execution::{AttributeMutation, Op};
 use crate::primitives::Gas;
-use crate::query::QueryStats;
 
-/// Prices operations and queries. Deterministic.
+/// Prices operations. Deterministic.
 pub trait CostModel {
     /// The gas for one operation. The [`Op`] carries all the schedule needs — its
     /// kind, payload size, and attribute counts.
     fn op_cost(&self, op: &Op) -> Gas;
-
-    /// The gas for a query, from the work it did.
-    fn query_cost(&self, stats: &QueryStats) -> Gas;
 }
 
 /// One transaction's gas, by what it pays for. Settlement, receipts and the
@@ -70,12 +66,6 @@ const G_ATTRIBUTE: Gas = 5_000;
 pub const fn purge_cost(indexed_attributes: usize) -> Gas {
     G_DELETE.saturating_add(G_ATTRIBUTE.saturating_mul(indexed_attributes as Gas))
 }
-/// Per entity a query scans.
-const G_SCANNED: Gas = 100;
-/// Per index lookup a query makes.
-const G_INDEX_LOOKUP: Gas = 2_000;
-/// Per entity a query returns.
-const G_RETURNED: Gas = 500;
 
 /// The size-dependent surcharge on a write: bytes stored plus attributes indexed.
 fn data_cost(attributes: &[Attribute]) -> Gas {
@@ -124,14 +114,6 @@ impl CostModel for PlaceholderCost {
             Op::Delete { .. } => G_DELETE,
         }
     }
-
-    fn query_cost(&self, stats: &QueryStats) -> Gas {
-        stats
-            .index_lookups
-            .saturating_mul(G_INDEX_LOOKUP)
-            .saturating_add(stats.entities_scanned.saturating_mul(G_SCANNED))
-            .saturating_add(stats.entities_returned.saturating_mul(G_RETURNED))
-    }
 }
 
 /// The operation costs a node charges on top of its store's receipts.
@@ -154,12 +136,6 @@ impl CostModel for OpCost {
             Self::Placeholder => PlaceholderCost.op_cost(op),
             Self::FromStore => 0,
         }
-    }
-
-    /// Queries serve RPC, not consensus, and keep the placeholder price
-    /// whatever the store.
-    fn query_cost(&self, stats: &QueryStats) -> Gas {
-        PlaceholderCost.query_cost(stats)
     }
 }
 
@@ -247,21 +223,6 @@ mod tests {
         assert_eq!(
             OpCost::Placeholder.op_cost(&create),
             PlaceholderCost.op_cost(&create)
-        );
-    }
-
-    #[test]
-    fn query_cost_sums_the_work() {
-        let stats = QueryStats {
-            entities_scanned: 4,
-            entities_returned: 2,
-            index_lookups: 1,
-            gas_used: 0,
-            partial: false,
-        };
-        assert_eq!(
-            PlaceholderCost.query_cost(&stats),
-            G_INDEX_LOOKUP + 4 * G_SCANNED + 2 * G_RETURNED
         );
     }
 }

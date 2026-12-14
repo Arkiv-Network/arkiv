@@ -1,8 +1,8 @@
 //! [`HostStateView`] — the reth host's `StateView`, on GolemDB.
 //!
-//! Every lane is GolemDB's: entities, the query index, the entity-minting
-//! nonces, and — since the accounts cutover — balances and
-//! transaction nonces too. All of it goes through [`GolemStateView`].
+//! Every lane is GolemDB's: entities, the entity-minting nonces, and — since
+//! the accounts cutover — balances and transaction nonces too. All of it goes
+//! through [`GolemStateView`].
 //!
 //! # Why the `EvmState` diff is still here
 //!
@@ -17,21 +17,18 @@
 //! block loop over a cache of its own. The state root does not retire it.
 
 use core::cell::RefCell;
-use core::ops::Bound;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use alloy_primitives::B256;
 use arkiv_golemdb_state::{GolemStateView, ViewError};
-use arkiv_interfaces::entity::AttributeValue;
 use arkiv_interfaces::primitives::{
     EntityAddress, EntityCreationNonce, UserAddress, UserBalance, UserNonce,
 };
 use arkiv_interfaces::purge::{PurgeReport, expired_filter};
 use arkiv_interfaces::statemanager::{
     AccountBalancesStore, AccountNoncesStore, BlockRef, Commitment, EntityCreationNoncesStore,
-    EntityStore, EntityUpdates, EqualityIndexStore, RangeIndexStore, ReadMode, StateCommit,
-    StateView, StoredEntity,
+    EntityStore, EntityUpdates, ReadMode, StateCommit, StateView, StoredEntity,
 };
 use arkiv_interfaces::store::{
     BranchId, CommitId, Metered, SealedCommit, Store, StoreError, StoreExt,
@@ -137,50 +134,6 @@ where
 
     fn commit_store(&mut self) -> Result<Commitment, Self::Error> {
         Ok(EntityStore::commit_store(&mut self.golem)?)
-    }
-}
-
-impl<B, E> EqualityIndexStore for HostStateView<B>
-where
-    B: BalanceAccess<Error = E> + NonceAccess<Error = E>,
-    E: core::fmt::Debug,
-{
-    type Error = HostError<E>;
-
-    fn get_equal_entities(
-        &self,
-        attribute: &[u8],
-        value: &AttributeValue,
-        read: ReadMode,
-    ) -> Result<Vec<EntityAddress>, Self::Error> {
-        Ok(self.golem.get_equal_entities(attribute, value, read)?)
-    }
-
-    fn get_prefixed_entities(
-        &self,
-        attribute: &[u8],
-        prefix: &str,
-        read: ReadMode,
-    ) -> Result<Vec<EntityAddress>, Self::Error> {
-        Ok(self.golem.get_prefixed_entities(attribute, prefix, read)?)
-    }
-}
-
-impl<B, E> RangeIndexStore for HostStateView<B>
-where
-    B: BalanceAccess<Error = E> + NonceAccess<Error = E>,
-    E: core::fmt::Debug,
-{
-    type Error = HostError<E>;
-
-    fn get_within_range(
-        &self,
-        attribute: &[u8],
-        low: Bound<&AttributeValue>,
-        high: Bound<&AttributeValue>,
-        read: ReadMode,
-    ) -> Result<Vec<EntityAddress>, Self::Error> {
-        Ok(self.golem.get_within_range(attribute, low, high, read)?)
     }
 }
 

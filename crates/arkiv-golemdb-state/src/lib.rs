@@ -2,14 +2,13 @@
 //!
 //! Replaces `arkiv-reth-mpt-committed-store`. Most of that crate is index machinery
 //! built because Ethereum's account trie has none; a GolemDB store indexes attribute
-//! cells itself, so [`indices`] writes lookups as store queries and nothing more.
+//! cells itself.
 #![no_std]
 
 extern crate alloc;
 
 pub mod accounts;
 pub mod entities;
-pub mod indices;
 pub mod prefill;
 pub mod view;
 

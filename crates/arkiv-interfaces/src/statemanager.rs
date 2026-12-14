@@ -8,9 +8,8 @@
 
 use alloc::vec::Vec;
 use core::fmt::Debug;
-use core::ops::Bound;
 
-use crate::entity::{Attribute, AttributeValue, CreationFlags, Entity};
+use crate::entity::{Attribute, CreationFlags, Entity};
 use crate::primitives::{
     BlockNumber, EntityAddress, EntityCreationNonce, Hash, UserAddress, UserBalance, UserNonce,
 };
@@ -249,44 +248,6 @@ pub trait EntityStore {
     fn commit_store(&mut self) -> Result<Commitment, Self::Error>;
 }
 
-/// The equality index: `(attribute, typed value) → entities`. The type is part
-/// of the bucket. String attributes also answer `STARTSWITH` here.
-pub trait EqualityIndexStore {
-    type Error: Debug;
-
-    /// Ascending entity order.
-    fn get_equal_entities(
-        &self,
-        attribute: &[u8],
-        value: &AttributeValue,
-        read: ReadMode,
-    ) -> Result<Vec<EntityAddress>, Self::Error>;
-
-    /// Raw byte prefix, no normalization. Ascending entity order.
-    fn get_prefixed_entities(
-        &self,
-        attribute: &[u8],
-        prefix: &str,
-        read: ReadMode,
-    ) -> Result<Vec<EntityAddress>, Self::Error>;
-}
-
-/// The range index: ordered lookups over the range-indexable types.
-pub trait RangeIndexStore {
-    type Error: Debug;
-
-    /// The bounds' type names the scanned bucket set: mixed-type bounds match
-    /// nothing, and a host may refuse a fully unbounded pair. Ascending entity
-    /// order.
-    fn get_within_range(
-        &self,
-        attribute: &[u8],
-        low: Bound<&AttributeValue>,
-        high: Bound<&AttributeValue>,
-        read: ReadMode,
-    ) -> Result<Vec<EntityAddress>, Self::Error>;
-}
-
 /// What graduating a committed [`StateView`] produces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StateCommit {
@@ -302,8 +263,6 @@ pub struct StateCommit {
 /// one handle with one error type, plus an overlay for what this view stages.
 pub trait StateView:
     EntityStore<Error = <Self as StateView>::Error>
-    + EqualityIndexStore<Error = <Self as StateView>::Error>
-    + RangeIndexStore<Error = <Self as StateView>::Error>
     + AccountBalancesStore<Error = <Self as StateView>::Error>
     + AccountNoncesStore<Error = <Self as StateView>::Error>
     + EntityCreationNoncesStore<Error = <Self as StateView>::Error>
@@ -351,6 +310,7 @@ pub mod conformance;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entity::AttributeValue;
     use alloc::vec;
 
     #[test]
