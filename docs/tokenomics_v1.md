@@ -1,331 +1,260 @@
-# Arkiv tokenomics V1: what is implemented
+# Arkiv tokenomics V1: Mumbai Implementation
 
-State of `main` at v1.0.0 (commit `827a83b`), 2026-11-01. This document describes the fee model
-as the code implements it. It replaces `docs/tokenomics-iteration-1-plan.md` on the branch
-`matthiaszimmermann/feat/tokenomics-init` as the reference for what exists; that plan is partly out
-of date. Where this document and the code disagree, the code is right and this document has a bug.
+Checked against commit `36ed9e8` (2026-12-04: where the document and the code disagree, the code is right).
 
-## Management summary
-
-- **One fee, as on Ethereum.** Every Arkiv transaction pays `gas used × gas price`, with the same
-  EIP-1559 base fee and tip that Ethereum uses. Wallets and the SDK need nothing special.
-- **Gas has two parts.** *Compute gas* pays for the work a transaction does: its calldata, and the
-  database work GolemDB measures for it. *Storage gas* pays for the space an entity occupies,
-  multiplied by the number of blocks it occupies it. Storing more, or for longer, costs
-  proportionally more.
-- **All prices come from the genesis file.** 32 GolemDB weights and 6 Arkiv storage parameters set
-  every price. They are fixed for the lifetime of a chain: changing them means a new chain.
-- **Today's values are placeholders, not calibrated prices.** On the dev chain, the floor that
-  Ethereum puts on calldata (EIP-7623) currently dominates the compute fee, and the GolemDB weights
-  barely register. The storage price works out at about $1.80 per GB per month at a 1 gwei base
-  fee and GLM at $0.10.
-- **Throughput is bounded by the block gas limit.** It is effectively fixed at 30M gas per block
-  because of a bug: the configured target is ignored. On rabdi, about 250 small entities fit in
-  one block. How much reserve the nodes have beyond that has not been measured.
-- **Storage fees go to a pool, not into the burn.** The base-fee share of compute gas is burned,
-  as on Ethereum. The base-fee share of storage gas is credited to a pool account at the Arkiv
-  system address. Tips go to the block producer.
-- **Next steps:** fix the gas-limit bug, measure how long full blocks take the nodes against the
-  2-second slot, calibrate the GolemDB weights against measured time, and set the storage
-  parameters from economic targets. Each round of changes needs a new test chain.
-
-## Contents
-
-1. [How fees work in one page](#1-how-fees-work-in-one-page)
-2. [Fee calculation](#2-fee-calculation)
-   - [2.1 Gas used](#21-gas-used)
-   - [2.2 Compute gas](#22-compute-gas)
-   - [2.3 GolemDB cost](#23-golemdb-cost)
-   - [2.4 Storage units](#24-storage-units)
-   - [2.5 Storage time](#25-storage-time)
-   - [2.6 Storage gas](#26-storage-gas)
-   - [2.7 Payment and where it goes](#27-payment-and-where-it-goes)
-   - [2.8 Reverts, running out of gas, bad calldata](#28-reverts-running-out-of-gas-bad-calldata)
-   - [2.9 Rules that are not prices](#29-rules-that-are-not-prices)
-   - [2.10 Expired entities and the purge](#210-expired-entities-and-the-purge)
-   - [2.11 A worked example](#211-a-worked-example)
-3. [Getting to calibrated parameters](#3-getting-to-calibrated-parameters)
-4. [Where it is in the code](#4-where-it-is-in-the-code)
-
-## 1. How fees work in one page
+## Summary
 
 Arkiv is a reth-based chain without an EVM. Transactions to the Arkiv system address
 `0x4400000000000000000000000000000000000044` carry a batch of entity operations: create, patch,
-extend, transfer and delete. Any other transaction is a plain value transfer. Contract creation is
-refused.
+extend, transfer and delete. Any other transaction is a plain value transfer (e.g. the testnet
+faucet). Contract creation is blocked.
 
-An entity transaction is metered as it runs:
+- **One fee, as on Ethereum.** Every transaction pays `gasUsed × effective gas price`, with
+  EIP-1559's base fee and tip. Wallets and the SDK need nothing special.
+- **Throughput is bounded by the block gas limit**: `--builder.gaslimit`, else the genesis `gasLimit`. 
+- **Gas has two parts.**
+  - *Compute gas* pays for calldata and the database work GolemDB meters.
+  - *Storage gas* pays for an entity's size multiplied by the blocks it is kept.
+- **Fee targets.**
+  - The base-fee share of compute gas is burned (Ethereum standard for compute).
+  - Fee tips go to the block producer (Ethereum standard).
+  - The base-fee share of storage gas is credited to a pool at the Arkiv system address (Arkiv specific). 
+- **All metering/price parameters from the genesis file**: 32 GolemDB weights and 6 Arkiv storage parameters.
+  Changing them means a new chain.
+- **Today's values are placeholders.** On the dev chain the EIP-7623 calldata floor dominates
+  compute, and storage costs about $1.80 per GB-month at 1 gwei and $0.10/GLM.
 
-1. The transaction's own terms are priced from its calldata, as on Ethereum.
-2. Each operation calls GolemDB, Arkiv's database. GolemDB returns the cost of each call, computed
-   from its genesis weights. These costs add up to the GolemDB cost.
-3. Each create, extend or growing patch buys *storage time*: storage units multiplied by blocks.
-4. The sender pays `gasUsed × effective gas price`. The base-fee share of storage gas goes to the
-   pool, the rest of the base fee is burned, and the tip goes to the block producer.
 
-A transaction never pays more than its gas limit. If it would, it runs out of gas and pays the
-whole limit.
+## 1. Gas
 
-## 2. Fee calculation
+- All gas values are whole numbers and `⌈x⌉` rounds up. 
+- Every sum and product is checked: an
+overflow ends the transaction deterministically as out of gas.
+- `gasUsed` is what the receipt shows and what the sender pays. 
 
-Notation: all gas values are whole numbers. `⌈x⌉` rounds up.
-Every sum and product is checked: an overflow does not wrap or saturate; it ends the transaction
-as out of gas, identically on every node.
+```text
+gasUsed     = compute_gas + storage_gas + purge_gas       (purge_gas is always 0 so far; see 1.6)
 
-### 2.1 Gas used
+compute_gas = max(tx_gas + golemdb_cost , floor_gas)
+tx_gas      = 21,000 + 4  × tokens                        (EIP-2028)
+floor_gas   = 21,000 + 10 × tokens                        (EIP-7623)
+tokens      = zero_bytes + 4 × nonzero_bytes              (of the calldata)
 
-```
-gasUsed = compute_gas + storage_gas + purge_gas
-
-purge_gas = 0                                    (not collected yet; see 2.10)
-```
-
-`gasUsed` is what the receipt shows and what the sender is charged for.
-
-### 2.2 Compute gas
-
-```
-compute_gas = max( tx_gas + golemdb_cost , floor_gas )
-
-tx_gas    = 21,000 + 4  × tokens(calldata)
-floor_gas = 21,000 + 10 × tokens(calldata)
-
-tokens(calldata) = zero_bytes + 4 × nonzero_bytes
+storage_gas = ⌈ Σ_ops storage_time × capacity_rate / 1,000,000 ⌉
 ```
 
-- `tx_gas` is Ethereum's intrinsic gas: 4 gas per zero byte and 16 per non-zero byte of calldata
-  (EIP-2028).
-- `floor_gas` is Ethereum's calldata floor (EIP-7623, Prague): 10 gas per token. It is applied
-  once per transaction, to compute gas only.
-- `golemdb_cost` is the sum of the costs of every GolemDB call the transaction makes (2.3). That
-  includes reading the sender's entity nonce at the start, from which new entity keys are derived.
-- Arkiv adds no per-operation charge of its own on GolemDB. (A provisional per-operation price list,
-  `PlaceholderCost`, exists only for the in-memory test store, which reports no costs. It is never
-  used on a GolemDB node.)
 
-A plain value transfer has no GolemDB cost and buys no storage:
+### 1.1 Compute gas
 
-```
-gasUsed(transfer) = max( 21,000 , tx_gas , floor_gas )
-```
+Compute gas is built bottom up, in three levels:
 
-### 2.3 GolemDB cost
+- Level 1: a batch's compute gas includes the sum of its entity operations' costs, `golemdb_cost`.
+- Level 2: an entity operation costs `op_cost`, the sum of the GolemDB record writes it makes.
+- Level 3: a record write costs `write_cost`, the sum of the cell and index reads and writes it needs.
 
-GolemDB prices each call from a *ledger*: how many times each kind of work was done. The call's
-cost is the ledger weighed with the genesis weights:
-
-```
-call_cost = Σ_w  count_w × weight_w        over the 32 GolemDB weights w
+```text
+compute_gas   = max(tx_gas + golemdb_cost , floor_gas)          the batch (one transaction)
+golemdb_cost  = Σ over the batch's entity operations:  op_cost
+op_cost       = arkiv_op_cost + Σ over the operation's record writes:  write_cost
+arkiv_op_cost = 0                                               Arkiv's own charge; none yet (3.1)
 ```
 
-For a write, GolemDB's own specification (`docs/golemdb-metering.md` in the GolemDB repository)
-defines the counts:
+**Level 2: entity operation → record writes.** Each entity is one GolemDB record. Record operations result in the record writes shown below.
 
-```
-record op cost       = admission cost + read.key + write.record.{create | patch | delete}
-                     + Σ cell operation costs
-                     + Σ index operation costs
-
-admission cost       = write.admission.base
-                     + entries inspected × write.admission.entry
-                     + bytes validated   × write.admission.byte
-
-cell operation cost  = read.cell                                  (only when read)
-                     + write.cell.{create | update | delete}
-                     + cell_trie_depth × write.cell_trie_update
-                     + cell bytes written × write.cell_byte
-
-index operation cost = read.term + write.index.{join | leave}
-                     + index_trie_depth × write.index_trie_update
-                     + write.index_term_create                    (only if the term is new)
-                     + index bytes written × write.index_byte
-```
-
-- Trie depth is modelled, not measured: `⌈log₁₆ N⌉` of the trie's size at the start of the
-  block, capped at 7. A busier database therefore charges slightly more per write.
-- Work is charged even if it is later rolled back. Nothing is refunded.
-- The weights for standalone reads, queries and logs are declared, and must be set in the genesis
-  file, but GolemDB does not meter that work during execution yet. Queries over RPC are not part
-  of consensus and are not charged.
-
-### 2.4 Storage units
-
-The size of an entity, weighed with four genesis parameters:
-
-```
-storage_units = cell_bytes    × cell_byte_units
-              + index_bytes   × index_byte_units
-              + cells         × c_cell
-              + indexed_cells × c_idx
-```
-
-The four counts come from GolemDB's per-record metadata (`#meta`), never from Arkiv's own
-counting. They cover the entity's user attributes; GolemDB's fixed-size system cells are not
-included. GolemDB counts bytes this way:
-
-- a cell: `8 + |name|` bytes of key, plus `1 + |value|` bytes of value
-- an index entry: `|name| + 2 + |value|` bytes
-
-For a write, the change in units is computed the same way from the write's details: everything
-it wrote, minus everything it deleted. An updated cell counts its old bytes out and its new bytes
-in.
-
-```
-units_delta = units(written) − units(deleted)            (may be negative)
-growth      = max(units_delta, 0)
-```
-
-### 2.5 Storage time
-
-Each operation buys storage time, in unit-blocks:
-
-| Operation | Storage time bought |
+| Entity operation | GolemDB record writes |
 | --- | --- |
-| create | `growth × (expires_at − current_block)`. A create's growth is the entity's whole size. |
-| patch | `growth × (expires_at − current_block)`: only net growth, for the rest of the entity's life. A patch that shrinks the entity, or keeps its size, buys nothing and refunds nothing. |
-| extend | `units_before × (new_expires_at − old_expires_at)`: the size the entity has, for the blocks added. |
-| transfer | 0 |
-| delete | 0. No refund for the time not used. |
+| create | create the entity record; patch the sender's account record (creation nonce + 1) |
+| patch | patch the entity record |
+| extend, transfer | patch the entity record's system attributes (expiry, owner) |
+| delete | delete the entity record |
 
-`current_block` is the number of the block the transaction is included in. The storage time of a
-transaction is the sum over its operations:
+Reads are charged where a write needs them: every record write pays for the reads it makes
+(`read.key`, `read.cell`, `read.term` in level 3). The executor's own reads, separate GolemDB
+`get` calls, cost 0 in GolemDB v1.0.0: the sender's creation nonce once per batch, and each entity
+before an operation, to check that it exists, is not expired and belongs to the sender.
 
+**Level 3: record write → cells and index entries.** A record is a list of cells: one per
+attribute, plus GolemDB's own cells (the key binding, `#key`, `#meta`). Each indexed attribute is
+also an entry in the index. A write's cost is a fixed part for the record plus one part per cell
+and per index entry it touches, each including the read it needs (GolemDB's
+`docs/golemdb-metering.md`, D2):
+
+```text
+write_cost  = admission + record_base + Σ cell_cost + Σ index_cost
+
+admission   = write.admission.base
+            + entries inspected × write.admission.entry
+            + bytes validated   × write.admission.byte
+record_base = read.key                                      (read: look up the record's key binding)
+            + write.record.{create | patch | delete}
+
+cell_cost   = read.cell                                     (read: the old value; patch and delete only)
+            + write.cell.{create | update | delete}
+            + cell_trie_depth × write.cell_trie_update
+            + cell bytes written × write.cell_byte
+
+index_cost  = read.term                                     (read: look up the term)
+            + write.index.{join | leave}
+            + index_trie_depth × write.index_trie_update
+            + write.index_term_create                       (only if the term is new)
+            + index bytes written × write.index_byte
 ```
-storage_time = Σ_ops storage time bought
+
+- Which cells a write touches: a create creates every attribute cell plus GolemDB's three own cells;
+  a patch reads and updates `#meta` and touches only the attributes it changes; a delete deletes
+  every cell. An indexed attribute whose value changes leaves its old term and joins the new one.
+- Every name such as `write.cell.create` is one of the 32 GolemDB weights from genesis. GolemDB
+  returns each write's cost with its ledger, the count per weight, so `write_cost = Σ count × weight`
+  can be checked from the receipt.
+- Trie depth is modelled as `⌈log₁₆ N⌉` of the trie's size at block start, capped at 7, so a
+  larger database charges slightly more per write.
+- Work rolled back by a revert is still charged. Standalone reads, queries and immutable-log rows
+  have declared weights but are not metered in execution yet. RPC queries are not charged.
+- Arkiv adds no charge of its own (`arkiv_op_cost = 0`). Its in-memory checks, key derivation,
+  the receipt and its free check reads above are considered covered by the 21,000 base. Whether
+  operations need a base cost of their own is open (section 3.1).
+- Event logs, one per successful operation, are not charged yet (section 3.1).
+
+### 1.2 Storage gas
+
+An entity's size, from GolemDB's per-record metadata (`#meta`) over all its attributes, user and
+system attributes alike:
+
+```text
+storage_units = cell_bytes × cell_byte_units + index_bytes × index_byte_units
+              + cells × c_cell + indexed_cells × c_idx
+
+growth        = max(units(written) − units(deleted) , 0)      (for one write)
 ```
 
-### 2.6 Storage gas
+| Operation | Storage time bought, in unit-blocks |
+| --- | --- |
+| create | `growth × (expires_at − current_block)`; growth is the entity's whole size |
+| patch | `growth × (expires_at − current_block)`; a shrinking patch buys nothing, refunds nothing |
+| extend | `units_before × (new_expires_at − old_expires_at)` |
+| transfer, delete | 0; a delete refunds nothing |
 
-```
-storage_gas = ⌈ storage_time × capacity_rate / 1,000,000 ⌉
-```
+`capacity_rate` is in micro-gas per unit per block. Rounding is applied once per transaction, so a
+batch never pays more than the same storage bought in one operation.
 
-`capacity_rate` is in micro-gas per storage unit per block. The rounding is applied once per
-transaction, so a batch never pays more than the same storage bought in one operation.
+### 1.3 Payment
 
-### 2.7 Payment and where it goes
-
-```
-effective_price = min( max_fee_per_gas , base_fee + max_priority_fee_per_gas )
-                  (for a legacy transaction: its gas_price)
-
+```text
+effective_price    = min(max_fee_per_gas , base_fee + max_priority_fee_per_gas)
 fee paid by sender = gasUsed × effective_price
 
 burned             = compute_gas × base_fee
-to the pool        = storage_gas × base_fee           (+ any value sent to the Arkiv address)
+to the pool        = storage_gas × base_fee
 to block producer  = gasUsed × (effective_price − base_fee)
 ```
 
-- The sender is charged for gas used, not for the gas limit, and nothing is reserved up front.
-  Before execution, the sender must still be able to afford `gas_limit × max_fee_per_gas + value`,
-  as on Ethereum.
+- The sender pays for gas used, not the gas limit, but must be able to afford
+  `gas_limit × max_fee_per_gas + value` before execution, as on Ethereum.
 - The pool is the balance of the Arkiv system address. Nothing pays out of it yet.
-- The base fee follows EIP-1559: it targets half the block gas limit and changes by at most 1/8 per
-  block. Arkiv adds one rule: it never falls below the genesis `baseFeePerGas`. Without that value
-  in the genesis file, the floor is reth's 1 gwei default.
+- The base fee follows EIP-1559, with one Arkiv rule: it never falls below the genesis block's
+  base fee.
 
-### 2.8 Reverts, running out of gas, bad calldata
+### 1.4 Failures
 
-| Outcome | Gas charged | Storage bought | Entity changes |
-| --- | --- | --- | --- |
-| Success | `gasUsed` as above | yes | kept |
-| Business-rule revert (e.g. not the owner, entity not found, lifetime too long) | `min( max(tx_gas + golemdb_cost_so_far, floor_gas), gas_limit )` | none | none |
-| Out of gas, or an overflow | the whole `gas_limit` | none | none |
-| Calldata that does not decode | `min( max(tx_gas + cost of the nonce read, floor_gas), gas_limit )` | none | none |
+| Outcome | Gas charged | Storage and entity changes |
+| --- | --- | --- |
+| Success | `gasUsed` | kept |
+| Business-rule revert or undecodable calldata | `min( max(tx_gas + golemdb_cost_so_far, floor_gas), gas_limit)` | none |
+| Out of gas or overflow | the whole `gas_limit` | none |
 
-Before each operation runs, the executor checks that the compute so far fits the gas limit. After
-it runs, it checks that compute, storage and the floor together still fit. If either check fails,
-the transaction is out of gas.
+Undecodable calldata runs no operation, so its `golemdb_cost_so_far` is 0 and it pays
+`max(tx_gas, floor_gas)`. The
+executor checks the gas limit before each operation (compute so far) and after it (compute,
+storage and floor). A gas limit below `max(tx_gas, floor_gas)` makes the transaction invalid.
 
-A transaction whose gas limit is below `max(tx_gas, floor_gas)` is invalid: it is not included at
-all.
-
-### 2.9 Rules that are not prices
-
-These affect what may be bought, not what it costs:
+### 1.5 Limits
 
 - **Maximum lifetime.** A create or extend may not set an expiry more than `max_lifetime` blocks
-  after the current block. The rule bounds the lifetime that *remains*, so an entity can be
-  extended again and again, paying as it goes. An extend that does not move the expiry is
-  allowed, and checks nothing. Expiries never shorten. A permanent expiry is always refused.
-  Breaking the rule is a business-rule revert (`ExpiryBeyondMaxLifetime`).
-- **Size limits** from the genesis `cell_limits` and `record_limits`: the length of a name,
-  a string and a bytes value, and the number of cells and indexed cells per entity.
+  after the current block. It bounds the remaining lifetime, so an entity can be extended again
+  and again, paying as it goes. Expiries never shorten, permanent expiry is refused, and breaking
+  the rule reverts with `ExpiryBeyondMaxLifetime`.
+- **Size limits** from the genesis `cell_limits` and `record_limits`: name, string and bytes
+  lengths, and cells and indexed cells per entity.
 
-### 2.10 Expired entities and the purge
+### 1.6 Purge
 
-Expired entities are removed by a protocol transaction that the block producer adds at the start
-of every block. Nobody pays for it:
+A protocol transaction at the start of every block removes expired entities. Nobody pays for it:
 
-- it removes at most 10 expired entities (`MAX_PURGE_KEYS`), within a gas limit of 1,000,000.
-  If more expire at once, the rest wait for later blocks.
-- each removal counts `10,000 + 5,000 × indexed attributes` gas towards that limit. These are
-  provisional numbers, not GolemDB costs.
-- its gas counts towards the block's `gasUsed`, so it takes up to 1M gas of block space
-- it pays no fee, so the purge work is currently funded by nobody
+- it removes at most 10 entities (`MAX_PURGE_KEYS`) within a 1M gas limit; the rest wait
+- each removal counts a provisional `10,000 + 5,000 × indexed attributes` gas, not a GolemDB cost
+- its gas counts towards the block's `gasUsed`
 
-`purge_gas`, a deletion reserve paid at creation time, is part of the formula but is always 0 in
-this version.
+`purge_gas`, a deletion reserve paid at creation, is part of the formula but always 0.
 
-### 2.11 A worked example
+### 1.7 Worked example
 
-From the tokenomics crate's tests, with `capacity_rate = 14`: an entity of 1,556 storage units
-created to expire 3,888,000 blocks (90 days at 2 s per block) after the current block.
+With `capacity_rate = 14`, an entity of 1,556 units kept for 3,888,000 blocks (90 days at 2 s):
 
-```
-storage_time = 1,556 × 3,888,000           = 6,049,728,000 unit-blocks
-storage_gas  = ⌈6,049,728,000 × 14 / 10⁶⌉   = ⌈84,696.192⌉ = 84,697 gas
+```text
+storage_gas = ⌈1,556 × 3,888,000 × 14 / 10⁶⌉ = ⌈84,696.192⌉ = 84,697 gas  ≈ 0.0000847 GLM at 1 gwei
+
+per unit per 30 days = 14 × 1,296,000 / 10⁶ = 18.144 gas
+1 GB for 30 days     = 18.144 × 10⁹ gas = 18.144 GLM at 1 gwei ≈ $1.81 at $0.10/GLM
 ```
 
-At a base fee of 1 gwei, the pool receives 84,697 gwei, about 0.0000847 GLM.
+## 2. Getting to calibrated parameters
 
-What this price means per byte (taking one storage unit as one byte, and 30 days as 1,296,000
-blocks at 2 s each):
+- **Engine weights** answer *how much work is this?* Tune them by measurement, proportional to
+  node time and I/O.
+- **Storage parameters** (`capacity_rate`, unit weights, `max_lifetime`) answer *what should
+  holding data cost?* Set them from economic targets: price per GB-month, acceptable database
+  growth, and the largest entity one transaction should buy.
 
-```
-14 × 1,296,000 / 10⁶ = 18.144 gas per unit per 30 days
-1 GB for 30 days     = 18.144 × 10⁹ gas = 18.144 GLM at a 1 gwei base fee ≈ $1.81 at $0.10/GLM
-```
+Steps:
 
-## 3. Getting to calibrated parameters
+1. **Measure** block build, follower validation and GolemDB commit times (p95/p99) on a local node
+   or Kurtosis with rabdi's genesis and a database pre-filled to several months of state.
+2. **Calibrate engine weights** by fitting time against ledgers logged with
+   `--log.stdout.filter 'arkiv::golemdb::metering=debug'`; then decide whether the calldata floor
+   should stay dominant.
+3. **Raise the block gas limit** step by step (e.g. 30M → 45M → 60M), keeping a full block under
+   about a third of the 2-second slot.
+4. **Set storage parameters** from the targets, and check that the largest intended entity fits
+   the per-transaction gas limit for its full lifetime.
+5. **Repeat on a fresh test chain** for each set of values: pricing cannot change on a running
+   chain yet.
 
-The two kinds of parameters answer different questions and should be tuned separately:
+## 3. TODO
 
-- **Engine weights** answer *how much work is this?* They should be proportional to the real time
-  and I/O a node spends, so that a full block of any mix of operations takes about the same time
-  to process. They are tuned by measurement.
-- **Storage parameters** (`capacity_rate`, the unit weights, `max_lifetime`) answer *what should
-  holding data cost?* They are tuned from economic targets: a price per GB-month, an acceptable
-  database growth per year, the cost of the largest entity a user should be able to buy in one
-  transaction.
+Every new or changed price parameter goes into the genesis file and so needs a new chain.
 
-A sequence that builds on what exists:
+### 3.1 Gaps in what is charged
 
-1. **Fix the block gas limit bug**, so a target other than 30M can be set and tested.
-2. **Measure time on a copy of the chain.** On a local node or Kurtosis with rabdi's genesis, fill
-   blocks and record each block's build time on the sequencer, validation time on the followers,
-   and GolemDB commit time, at the slow end (p95/p99) rather than on average. Do it with a database
-   pre-filled to several months of expected state, not an empty one.
-3. **Calibrate the engine weights.** GolemDB logs each call's ledger with
-   `--log.stdout.filter 'arkiv::golemdb::metering=debug'`. Fit measured time against the ledger
-   counts across mixed workloads, and set each weight proportional to its time. Then decide
-   whether the EIP-7623 calldata floor should stay the dominant term.
-4. **Raise the block gas limit step by step**, for example 30M → 45M → 60M, and keep a full block
-   under about a third of the 2-second slot. That leaves room for propagation, the consensus client
-   and slower follower hardware.
-5. **Set the storage parameters** from the economic targets, and check that the largest entity
-   meant to be buyable for the full lifetime fits the per-transaction gas limit.
-6. **Repeat on a fresh test chain** for each set of values. Pricing is fixed at genesis: there is
-   no way to change it on a running chain yet.
+- [ ] **Charge for event logs.** Each successful operation adds an event log to the receipt, and
+  nothing pays for it. Decide on a formula: Ethereum's `375 + 375 × topics + 8 × data bytes`
+  would be 1,500 to 2,012 gas per Arkiv event. A reverted batch writes no logs, so either charge
+  logs on success only, from the batch's results, or keep log gas spent on a revert as Ethereum
+  does, as a deliberate choice.
+- [ ] **Decide whether Arkiv operations need base costs.** Arkiv's own work per operation
+  (in-memory validity checks, key derivation, the receipt entry, and the record reads that check
+  existence, expiry and ownership, which GolemDB does not charge) is now assumed covered by the
+  21,000 transaction base (1.1). That base is paid once per transaction, so a batch of hundreds of
+  operations pays it once. A fixed base cost per operation type (create, patch, extend, transfer,
+  delete) would fix that. It must cover only work GolemDB does not already meter, or that work is
+  charged twice. Size it from the measurements in section 2, step 1.
 
-Things to settle along the way:
+### 3.2 Purge
 
-- the purge is unpaid, and `purge_gas` is always 0
-- at most 10 expired entities are removed per block, so a sustained rate above 5 expiries per
-  second builds a backlog
-- nothing pays out of the storage pool yet
-- standalone reads, queries and logs are not metered in execution
-- the purge's per-entity cost is a provisional constant, not a GolemDB cost
+- [ ] **Design and Implement Purging.** 
+- [ ] **Make the purge paid.** Replace the `purge_gas` value (now always 0) with a deterministic value that covers the removal of the record and the maintenance of the indexes.
+
+### 3.3 Storage pool
+
+- [ ] **Decide what the pool pays for.** Storage fees accumulate at the Arkiv system address and
+  nothing pays out of it.
+
+### 3.4 Calibration and operations
+
+- [ ] **Replace the placeholder values** for the 32 GolemDB weights and the 6 storage parameters by
+  following section 2.
+- [ ] **Measure the nodes' reserve** beyond the block gas limit, and set `--builder.gaslimit` from it.
+- [ ] **Allow pricing to change on a running chain**, e.g. parameters activated at a fork block,
+  so calibration does not need a new chain each time.
 
 ## 4. Where it is in the code
 
@@ -340,6 +269,6 @@ Things to settle along the way:
 | Per-block pricing snapshot | `crates/arkiv-reth-executor/src/lib.rs` (`BlockPricing`) |
 | Base-fee floor | `crates/arkiv-reth-chainspec/src/lib.rs` (`next_block_base_fee`) |
 | Purge transaction | `crates/arkiv-reth-payload-builder/src/lib.rs` (`protocol_transaction`) |
-| Provisional costs (purge; test store only) | `crates/arkiv-interfaces/src/gas.rs` |
+| Provisional costs: purge, plus `PlaceholderCost` for stores that report no costs (in-memory, prefill) | `crates/arkiv-interfaces/src/gas.rs` |
 | GolemDB weights and their cost formulas | GolemDB repository: `crates/metering`, `docs/golemdb-metering.md` |
 | Genesis format | `docs/genesis-spec.md` |
