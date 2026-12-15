@@ -1,8 +1,7 @@
 //! [`GolemStateView`] — Arkiv's `StateView` over one GolemDB [`Store`].
 //!
 //! Every store the view presents is the *same* store: entities are records,
-//! accounts are records in the reserved key namespace, and the indexes are the
-//! store's own query engine. So the view holds one handle, one branch to stage
+//! accounts are records in the reserved key namespace. So the view holds one handle, one branch to stage
 //! on, and one commit to read the base from. The per-store logic lives in the
 //! sibling modules, which implement their traits directly against this type.
 //!
@@ -21,21 +20,17 @@ use arkiv_interfaces::store::{BranchId, CommitId, ReadTarget, Store, StoreError}
 
 use crate::accounts::AccountError;
 use crate::entities::EntityError;
-use crate::indices::{IndexError, StoreIndices};
 
 /// Why an operation on a [`GolemStateView`] failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ViewError {
     Entity(EntityError),
     Account(AccountError),
-    Index(IndexError),
     Store(StoreError),
     /// A frame was merged or discarded without one being open.
     NoOpenFrame,
     /// A frame was begun while one was already open. Frames do not nest.
     FrameAlreadyOpen,
-    /// The operation isn't available on this host.
-    Unsupported(&'static str),
     /// The view cannot graduate — see [`StateView::graduate`].
     Graduate(&'static str),
 }
@@ -52,12 +47,6 @@ impl From<AccountError> for ViewError {
     }
 }
 
-impl From<IndexError> for ViewError {
-    fn from(error: IndexError) -> Self {
-        Self::Index(error)
-    }
-}
-
 impl From<StoreError> for ViewError {
     fn from(error: StoreError) -> Self {
         Self::Store(error)
@@ -70,7 +59,7 @@ pub struct GolemStateView<S: Store> {
     pub(crate) store: S,
     /// Where this view's writes are staged.
     pub(crate) branch: BranchId,
-    /// The commit `ViewOnBase` reads, and the one the indexes query.
+    /// The commit `ViewOnBase` reads.
     pub(crate) origin: CommitId,
     /// Net-against-base change per touched entity, ascending — the order
     /// [`EntityStore::get_uncommitted_deltas`] promises.
@@ -153,17 +142,6 @@ impl<S: Store> GolemStateView<S> {
     /// How many frames are open. Zero means writes land on the view's own branch.
     pub fn open_frames(&self) -> usize {
         self.frames.len()
-    }
-
-    /// The index lookups for this view, or a refusal if `read` asks for an
-    /// overlay the store's query engine cannot give.
-    pub(crate) fn indices(&self, read: ReadMode) -> Result<StoreIndices<'_, S>, ViewError> {
-        if !crate::indices::supports(read) {
-            return Err(ViewError::Unsupported(
-                "index lookups answer from a commit, never from a branch",
-            ));
-        }
-        Ok(StoreIndices::new(&self.store, self.origin))
     }
 
     /// The branch's content digest, read fresh.

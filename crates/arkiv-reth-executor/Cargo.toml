@@ -12,7 +12,7 @@ license.workspace = true
 [dependencies]
 # Arkiv's shared types and the `StateView` traits the executor runs on.
 arkiv-interfaces.workspace = true
-# The host state view: lib.rs drives all state (entities, index, balances, nonces)
+# The host state view: lib.rs drives all state (entities, balances, nonces)
 # through one `host_manager` view (`HostStateView` over the `WriteOverlay`).
 arkiv-reth-statemanager.workspace = true
 # The Solidity ABI (Operation[] calldata) the op decoder (decode.rs) parses.

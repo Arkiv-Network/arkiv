@@ -2,10 +2,9 @@
 //!
 //! # Read modes
 //!
-//! Unlike the indices, both [`ReadMode`]s are honourable here. `Store::get` accepts
-//! either target, so `ViewWithOverlay` reads through the branch (seeing this view's
-//! staged writes) and `ViewOnBase` reads the origin commit. Only ordered index
-//! lookups are commit-only, because only they go through `query`.
+//! Both [`ReadMode`]s are honourable here. `Store::get` accepts either target, so
+//! `ViewWithOverlay` reads through the branch (seeing this view's staged writes)
+//! and `ViewOnBase` reads the origin commit.
 //!
 //! # The commitment
 //!

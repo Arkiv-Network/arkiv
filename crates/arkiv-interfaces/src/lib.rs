@@ -19,7 +19,6 @@ pub mod gas;
 pub mod primitives;
 pub mod purge;
 pub mod query;
-pub mod rpc;
 pub mod statemanager;
 pub mod store;
 
@@ -29,9 +28,8 @@ pub use execution::*;
 pub use gas::*;
 pub use primitives::*;
 pub use query::*;
-pub use rpc::*;
 pub use statemanager::*;
 
-// `store` is deliberately NOT glob re-exported: it names `Query`/`QueryResult`
-// of its own, which are the store's wire shapes and not the Arkiv query AST in
-// `query`. Reach them as `arkiv_interfaces::store::*`.
+// `store` is deliberately NOT glob re-exported: it names a `Query` of its own,
+// which is the store's wire shape and not the Arkiv query AST in `query`. Reach
+// it as `arkiv_interfaces::store::*`.

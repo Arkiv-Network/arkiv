@@ -56,7 +56,7 @@ pub fn resolve_limit(requested: Option<u64>) -> Result<u64, String> {
 }
 
 /// The `arkiv_getEntityCount` request: an optional query to filter by (default
-/// `$all`) and an optional past block (default the tip).
+/// every entity) and an optional past block (default the tip).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CountRequest {

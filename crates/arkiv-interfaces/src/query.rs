@@ -1,4 +1,4 @@
-//! Queries: the query language, and the trait that answers it.
+//! Queries: the query language.
 
 mod filter;
 mod order;
@@ -8,9 +8,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::entity::{AttributeType, AttributeValue, Entity};
-use crate::primitives::{EntityAddress, Gas};
-use crate::statemanager::{BlockRef, StateView};
+use crate::entity::{AttributeType, AttributeValue};
 
 /// A query — a tree of predicates over an entity's attributes.
 ///
@@ -96,9 +94,9 @@ pub enum BuiltIn {
 /// A value a predicate compares against.
 ///
 /// It is exactly the stored [`AttributeValue`], so a predicate and the attribute it
-/// matches speak one type system: the query's bytes are derived the same way the
-/// writer derived the index's ([`AttributeValue::index_bytes`]), and a value of one
-/// type never matches an attribute of another.
+/// matches speak one type system: a value of one type never matches an attribute
+/// of another. Except on GolemDB, which stores `key` and `bytes32` as one type, so
+/// a value of either matches both.
 pub type AnnotVal = AttributeValue;
 
 /// The bounds of a [`Query::Between`]: a low and a high value of one type,
@@ -158,92 +156,4 @@ pub enum Direction {
     #[default]
     Ascending,
     Descending,
-}
-
-/// Where to start and how many to return.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PageParams {
-    /// How many entities to return. Must be greater than zero.
-    pub page_size: u64,
-    /// Resume after this cursor, when continuing a previous page.
-    pub cursor: Option<u64>,
-}
-
-/// The key half of an answer: the matching entity **keys** and the work it
-/// took. The [`QueryProcessor`] builds one of these from the index lanes, then
-/// turns the keys into full [`Entity`] values.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct QueryMatches {
-    /// The matching entity keys for this page.
-    pub keys: Vec<EntityAddress>,
-    /// A cursor for the next page, if more remain.
-    pub next_cursor: Option<u64>,
-    /// The statistics of the work done.
-    pub stats: QueryStats,
-}
-
-/// A page of query results: the matching entities and the work it took.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct QueryResult {
-    /// The matching entities for this page.
-    pub entities: Vec<Entity>,
-    /// A cursor for the next page, if more remain.
-    pub next_cursor: Option<u64>,
-    /// The statistics of the work done.
-    pub stats: QueryStats,
-}
-
-/// What a query cost to run — for pricing, and for insight into a query's work.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct QueryStats {
-    /// Entities the query looked at.
-    pub entities_scanned: u64,
-    /// Entities it returned.
-    pub entities_returned: u64,
-    /// Index lookups it made.
-    pub index_lookups: u64,
-    /// Gas charged — a placeholder until [`CostModel`](crate::gas::CostModel) is
-    /// filled in.
-    pub gas_used: Gas,
-    /// Whether it stopped early on a budget.
-    pub partial: bool,
-}
-
-/// Answers a query with a page of entities.
-///
-/// It decomposes the query tree into the index lanes' primitives —
-/// [`get_equal_entities`](crate::statemanager::EqualityIndexStore::get_equal_entities),
-/// [`get_within_range`](crate::statemanager::RangeIndexStore::get_within_range),
-/// [`get_prefixed_entities`](crate::statemanager::EqualityIndexStore::get_prefixed_entities)
-/// — combines the matches (`AND`/`OR`/`NOT`), then reads the matching entities
-/// back — adding paging and statistics along the way. One [`StateView`] for all
-/// of it: the indexes and the entities are lanes of the same view, so a
-/// processor never holds two stores that could disagree about which block they
-/// are at.
-pub trait QueryProcessor {
-    /// The view this processor reads the indexes and the entities through.
-    type State: StateView;
-    /// Error type — your choice; it only has to be `Debug`.
-    type Error: core::fmt::Debug;
-
-    /// Answer `query` at the current tip: one page of entities and the statistics
-    /// of the work done.
-    fn query(&self, query: &Query, page: PageParams) -> Result<QueryResult, Self::Error>;
-}
-
-/// Optional: answer queries against a **past block**, not just the current tip.
-///
-/// History is read at the older block's commit, so this is implementable
-/// exactly as far back as the backend retains the index and entities — a
-/// block outside that window is an error, never a silently-wrong answer from
-/// the tip. The query runs exactly as [`QueryProcessor::query`], but as of
-/// the state committed through `at`.
-pub trait HistoricalQuery: QueryProcessor {
-    /// Answer `query` as of block `at`.
-    fn query_at(
-        &self,
-        query: &Query,
-        page: PageParams,
-        at: BlockRef,
-    ) -> Result<QueryResult, Self::Error>;
 }

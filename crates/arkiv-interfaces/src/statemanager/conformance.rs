@@ -21,9 +21,6 @@
 //!
 //! - **Commitment values.** They come from the store behind the view. Only
 //!   that committing *works* is shared.
-//! - **Index lookups.** They answer from committed state, and nothing here can
-//!   commit: the suite holds a view, not the store behind it. Covered by each
-//!   implementation's own tests instead.
 //! - **Costs and write effects.** Only GolemDB reports them; the mock stores
 //!   report zero. GolemDB's own tests cover them.
 
