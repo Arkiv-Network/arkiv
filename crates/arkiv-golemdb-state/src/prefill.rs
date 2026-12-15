@@ -155,7 +155,7 @@ fn fixed<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arkiv_interfaces::store::reference::MemStore;
+    use crate::view::tests::store;
 
     const HASH: [u8; 32] = [0x4f; 32];
 
@@ -173,7 +173,7 @@ mod tests {
     /// up to the total and no further.
     #[test]
     fn the_record_counts_archives_up_to_the_total() {
-        let store = MemStore::new();
+        let store = store();
         assert_eq!(read(&store, ReadTarget::Commit(store.head())), Ok(None));
 
         let alloc = store.begin(None).unwrap();
@@ -204,7 +204,7 @@ mod tests {
 
     #[test]
     fn the_record_is_written_once() {
-        let store = MemStore::new();
+        let store = store();
         let branch = store.begin(None).unwrap();
         start(&store, branch, 3, HASH).unwrap();
         assert_eq!(
@@ -215,7 +215,7 @@ mod tests {
 
     #[test]
     fn a_store_never_prefilled_counts_nothing() {
-        let store = MemStore::new();
+        let store = store();
         let branch = store.begin(None).unwrap();
         assert_eq!(bump(&store, branch), Err(PrefillError::NotStarted));
     }
@@ -256,7 +256,7 @@ mod tests {
                 CELL_COMMITS,
             ),
         ] {
-            let store = MemStore::new();
+            let store = store();
             let branch = store.begin(None).unwrap();
             store.create(branch, RECORD_KEY, cells, None).unwrap();
             assert_eq!(

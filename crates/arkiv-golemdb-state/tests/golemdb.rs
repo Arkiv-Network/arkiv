@@ -1,9 +1,7 @@
 //! [`GolemStateView`] over the real GolemDB engine.
 //!
-//! The unit tests run over `MemStore`, whose write details are computed by the
-//! shared size rule rather than measured. GolemDB is the reference that rule is
-//! written against, so the shared `StateView` contract runs here too: the entity
-//! write details and frame rules it asserts must hold on the engine itself.
+//! The shared `StateView` contract runs here: the entity write details and frame
+//! rules it asserts must hold on the engine itself.
 
 use arkiv_golemdb::{
     CellLimits, Genesis, GolemDbConfig, GolemDbStore, HashAlgorithm, RecordLimits,

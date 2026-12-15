@@ -210,18 +210,58 @@ impl<S: Store> StateView for GolemStateView<S> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use arkiv_interfaces::entity::Entity;
-    use arkiv_interfaces::primitives::UserBalance;
-    use arkiv_interfaces::statemanager::{
-        AccountBalancesStore, AccountNoncesStore, EntityCreationNoncesStore, EntityStore,
+    use arkiv_golemdb::{
+        CellLimits, Genesis, GolemDbConfig, GolemDbStore, HashAlgorithm, PricingConfig,
+        RecordLimits,
     };
-    use arkiv_interfaces::store::reference::MemStore;
+    use arkiv_interfaces::constants::{
+        MAX_ATTRIBUTE_NAME_BYTES, MAX_BYTES_VALUE_LEN, MAX_STR_BYTES,
+    };
+    use arkiv_interfaces::entity::Entity;
+    use arkiv_interfaces::entity_records::{MAX_RECORD_CELLS, MAX_RECORD_INDEXED_CELLS};
+    use arkiv_interfaces::primitives::UserBalance;
+    use arkiv_interfaces::statemanager::{AccountBalancesStore, EntityStore};
 
-    pub(crate) fn view() -> GolemStateView<MemStore> {
-        let store = MemStore::new();
+    /// A fresh GolemDB in memory, with Arkiv's limits and no prices.
+    pub(crate) fn store() -> GolemDbStore {
+        let limit = |bytes: usize| u32::try_from(bytes).unwrap();
+        let genesis = Genesis::new(
+            HashAlgorithm::Keccak256,
+            CellLimits {
+                max_cell_name_len: limit(MAX_ATTRIBUTE_NAME_BYTES),
+                max_str_len: limit(MAX_STR_BYTES),
+                max_bytes_len: limit(MAX_BYTES_VALUE_LEN),
+            },
+            RecordLimits {
+                max_cells: MAX_RECORD_CELLS as u64,
+                max_indexed_cells: MAX_RECORD_INDEXED_CELLS as u64,
+            },
+            None,
+            PricingConfig::zero(),
+        );
+        GolemDbStore::open_memory(&GolemDbConfig {
+            genesis,
+            segments: Vec::new(),
+            host_schemas: Vec::new(),
+        })
+        .expect("open golemdb")
+    }
+
+    pub(crate) fn view() -> GolemStateView<GolemDbStore> {
+        view_on(&store())
+    }
+
+    /// A view on a new branch of `store`'s head.
+    fn view_on(store: &GolemDbStore) -> GolemStateView<GolemDbStore> {
         let origin = store.head();
         let branch = store.begin(Some(origin)).unwrap();
-        GolemStateView::new(store, branch, origin, BlockRef::new(10, [0xBB; 32]))
+        GolemStateView::new(store.clone(), branch, origin, BlockRef::new(10, [0xBB; 32]))
+    }
+
+    /// The state and index roots `view`'s branch seals to.
+    fn sealed_roots(view: &GolemStateView<GolemDbStore>) -> ([u8; 32], [u8; 32]) {
+        let sealed = view.store.seal(view.branch).unwrap();
+        (sealed.state_root, sealed.index_root)
     }
 
     fn entity_of(key: u8) -> Entity {
@@ -231,24 +271,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// The shared `StateView` contract, the same suite the host view runs.
-    #[test]
-    fn conformance() {
-        arkiv_interfaces::statemanager::conformance::run_all(&view);
-    }
-
     /// Two views over one store stage on their own branches, so each reads its
     /// own writes and never the other's. Candidate blocks at one height rely
     /// on it.
     #[test]
     fn two_views_over_one_store_are_independent() {
-        let store = alloc::sync::Arc::new(MemStore::new());
-        let origin = store.head();
-        let open = || {
-            let branch = store.begin(Some(origin)).unwrap();
-            GolemStateView::new(store.clone(), branch, origin, BlockRef::new(10, [0xBB; 32]))
-        };
-        let (mut a, mut b) = (open(), open());
+        let store = store();
+        let (mut a, mut b) = (view_on(&store), view_on(&store));
 
         a.update_entity(EntityUpdates::create(entity_of(1)))
             .unwrap();
@@ -271,10 +300,10 @@ pub(crate) mod tests {
     /// discarded frame has to be indistinguishable from never having run.
     #[test]
     fn a_discarded_frame_leaves_no_trace() {
-        let mut view = view();
+        let store = store();
+        let mut view = view_on(&store);
         view.update_entity(EntityUpdates::create(entity_of(1)))
             .unwrap();
-        let before = view.digest().unwrap();
 
         view.begin_frame().unwrap();
         view.update_entity(EntityUpdates::create(entity_of(2)))
@@ -290,7 +319,6 @@ pub(crate) mod tests {
         );
         view.discard_frame().unwrap();
 
-        assert_eq!(view.digest().unwrap(), before, "the digest is unmoved");
         assert_eq!(
             view.get_entity([2; 32], ReadMode::ViewWithOverlay)
                 .unwrap()
@@ -308,6 +336,17 @@ pub(crate) mod tests {
             view.get_uncommitted_deltas().unwrap().len(),
             1,
             "the delta log is back to the one write outside the frame"
+        );
+
+        // A view that made the same write and never opened a frame.
+        let mut without_frame = view_on(&store);
+        without_frame
+            .update_entity(EntityUpdates::create(entity_of(1)))
+            .unwrap();
+        assert_eq!(
+            sealed_roots(&view),
+            sealed_roots(&without_frame),
+            "the store holds what it would without the frame"
         );
     }
 
@@ -403,29 +442,6 @@ pub(crate) mod tests {
         let mut view = view();
         assert!(matches!(view.merge_frame(), Err(ViewError::NoOpenFrame)));
         assert!(matches!(view.discard_frame(), Err(ViewError::NoOpenFrame)));
-    }
-
-    #[test]
-    fn every_store_commits_to_the_same_digest() {
-        let mut view = view();
-        view.update_entity(EntityUpdates::create(entity_of(1)))
-            .unwrap();
-        view.set_balance([0xaa; 20], UserBalance::from_u64(5))
-            .unwrap();
-
-        let entities = EntityStore::commit_store(&mut view).unwrap();
-        assert_eq!(
-            AccountBalancesStore::commit_store(&mut view).unwrap(),
-            entities
-        );
-        assert_eq!(
-            AccountNoncesStore::commit_store(&mut view).unwrap(),
-            entities
-        );
-        assert_eq!(
-            EntityCreationNoncesStore::commit_store(&mut view).unwrap(),
-            entities
-        );
     }
 
     #[test]

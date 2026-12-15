@@ -1758,23 +1758,17 @@ mod tests {
         hash: [0; 32],
     };
 
-    /// A view over a fresh MemStore, on a branch of its head.
-    fn genesis_view() -> arkiv_golemdb_state::GolemStateView<
-        std::sync::Arc<arkiv_interfaces::store::reference::MemStore>,
-    > {
+    /// A view over a fresh in-memory GolemDB, on a branch of its head.
+    fn genesis_view() -> arkiv_golemdb_state::GolemStateView<HostStore> {
         use arkiv_interfaces::store::Store;
 
-        let store = std::sync::Arc::new(arkiv_interfaces::store::reference::MemStore::new());
+        let store = memory_golemdb(arkiv_golemdb::PricingConfig::zero(), vec![]);
         let branch = store.begin(None).expect("begin");
         let head = store.head();
         arkiv_golemdb_state::GolemStateView::new(store, branch, head, CLAMP_GENESIS)
     }
 
-    fn clamp_view(
-        amount: u64,
-    ) -> arkiv_golemdb_state::GolemStateView<
-        std::sync::Arc<arkiv_interfaces::store::reference::MemStore>,
-    > {
+    fn clamp_view(amount: u64) -> arkiv_golemdb_state::GolemStateView<HostStore> {
         let mut view = genesis_view();
         view.fetch_add_balance(CLAMP_ALICE, UserBalance::from_u64(amount))
             .expect("fund");
@@ -1838,8 +1832,11 @@ mod tests {
     /// leaves the branch exactly as it was: no zero-balance account appears.
     #[test]
     fn a_probe_writes_no_account() {
-        let mut view = genesis_view();
-        let before = view.digest().unwrap();
+        use arkiv_interfaces::store::Store;
+
+        let store = memory_golemdb(arkiv_golemdb::PricingConfig::zero(), vec![]);
+        let branch = store.begin(None).expect("begin");
+        let mut view = branch_view(&store, branch);
 
         let probe = FeeEnv {
             charge: false,
@@ -1854,7 +1851,7 @@ mod tests {
             &TxEnv::default(),
         )
         .expect("a probe settles");
-        assert_eq!(view.digest().unwrap(), before, "the branch is untouched");
+        assert!(untouched(&store, branch), "the branch is untouched");
     }
 
     /// What one entity transaction through the whole entry left behind.
@@ -1920,20 +1917,26 @@ mod tests {
         assert!(evm.branch.is_none(), "the refused branch is not kept");
     }
 
-    /// Prices are consensus data: a store without a price list is refused,
-    /// never priced with defaults.
+    /// Prices are consensus data: a store without the host's price list is
+    /// refused, never priced with defaults.
     #[test]
-    fn a_store_without_prices_is_refused() {
+    fn a_store_without_host_prices_is_refused() {
         use arkiv_interfaces::store::{Store, StoreExt};
-        let store: HostStore =
-            std::sync::Arc::new(arkiv_interfaces::store::reference::MemStore::new());
+        let store = memory_golemdb(arkiv_golemdb::PricingConfig::zero(), vec![]);
         let genesis = store.begin(None).unwrap();
         store.commit_tagged(genesis, [0; 32]).unwrap();
-        assert!(
-            BlockPricing::load(&store, store.head())
-                .unwrap_err()
-                .contains("PricingUnavailable")
-        );
+        let error = BlockPricing::load(&store, store.head()).unwrap_err();
+        assert!(error.contains("host pricing"), "{error}");
+    }
+
+    /// A price list the store cannot produce is an error, never a default.
+    #[test]
+    fn a_missing_price_snapshot_is_refused() {
+        use arkiv_interfaces::store::{CommitId, Store};
+        let store = host_store(PRICED);
+        let unknown = CommitId(store.head().0 + 1);
+        let error = BlockPricing::load(&store, unknown).unwrap_err();
+        assert!(error.starts_with("pricing snapshot: "), "{error}");
     }
 
     /// An in-memory GolemDB with every engine weight set to `weight`, the
@@ -1953,6 +1956,35 @@ mod tests {
                 .zip([14, 1, 1, 64, 64, 1_000_000])
                 .map(|(name, value)| (name.to_owned(), value)),
         );
+        let store = memory_golemdb(
+            pricing,
+            vec![arkiv_golemdb::HostMeteringSchema {
+                code_version: arkiv_tokenomics::schedule::HOST_CODE_VERSION,
+                weight_names: arkiv_tokenomics::schedule::HOST_WEIGHT_NAMES
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            }],
+        );
+        seed_genesis(
+            &store,
+            [0x11; 32],
+            [GenesisAccount {
+                address: HOST_SENDER,
+                balance: U256::from(HOST_FUNDS),
+                nonce: 0,
+            }],
+        )
+        .expect("seed")
+        .expect("fresh");
+        store
+    }
+
+    /// An in-memory GolemDB with Arkiv's limits, `pricing` and `host_schemas`.
+    fn memory_golemdb(
+        pricing: arkiv_golemdb::PricingConfig,
+        host_schemas: Vec<arkiv_golemdb::HostMeteringSchema>,
+    ) -> HostStore {
         let limit = |bytes: usize| u32::try_from(bytes).unwrap();
         let genesis = arkiv_golemdb::Genesis::new(
             arkiv_golemdb::HashAlgorithm::Keccak256,
@@ -1969,32 +2001,14 @@ mod tests {
             None,
             pricing,
         );
-        let store: HostStore = std::sync::Arc::new(
+        std::sync::Arc::new(
             arkiv_golemdb::GolemDbStore::open_memory(&arkiv_golemdb::GolemDbConfig {
                 genesis,
                 segments: vec![],
-                host_schemas: vec![arkiv_golemdb::HostMeteringSchema {
-                    code_version: arkiv_tokenomics::schedule::HOST_CODE_VERSION,
-                    weight_names: arkiv_tokenomics::schedule::HOST_WEIGHT_NAMES
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect(),
-                }],
+                host_schemas,
             })
             .expect("open golemdb"),
-        );
-        seed_genesis(
-            &store,
-            [0x11; 32],
-            [GenesisAccount {
-                address: HOST_SENDER,
-                balance: U256::from(HOST_FUNDS),
-                nonce: 0,
-            }],
         )
-        .expect("seed")
-        .expect("fresh");
-        store
     }
 
     /// Run `ops` as one entity transaction on a fresh block branch over
@@ -2125,11 +2139,16 @@ mod tests {
         )
     }
 
-    /// Whether `branch` holds exactly what a fresh branch at head holds.
+    /// Whether `branch` holds exactly what a fresh branch at head holds: the
+    /// same state and index roots once sealed.
     fn untouched(store: &HostStore, branch: BranchId) -> bool {
         use arkiv_interfaces::store::Store;
+        let roots = |branch| {
+            let sealed = store.seal(branch).expect("seal");
+            (sealed.state_root, sealed.index_root)
+        };
         let fresh = store.begin(Some(store.head())).expect("begin");
-        branch_view(store, branch).digest().unwrap() == branch_view(store, fresh).digest().unwrap()
+        roots(branch) == roots(fresh)
     }
 
     /// GolemDB that prices nothing, and one that charges 1 per unit of work.
@@ -2456,27 +2475,9 @@ mod tests {
     /// transactions -- finds no seal, and the node rejects its own block.
     #[test]
     fn seal_keyed_by_transactions_executed() {
-        use arkiv_interfaces::store::reference::MemStore;
         use reth_ethereum::evm::revm::database_interface::EmptyDB;
 
-        // The dev genesis's Arkiv weights: prices must come from the store.
-        let store: HostStore = Arc::new(MemStore::with_pricing(
-            arkiv_interfaces::store::PricingModel {
-                version: 1,
-                golemdb_code_version: 1,
-                host_code_version: arkiv_tokenomics::schedule::HOST_CODE_VERSION,
-                weights: Arc::new(
-                    arkiv_tokenomics::schedule::HOST_WEIGHT_NAMES
-                        .into_iter()
-                        .zip([14, 1, 1, 64, 64, 7_884_000])
-                        .map(|(name, value)| (name.to_owned(), value))
-                        .collect(),
-                ),
-            },
-        ));
-        store
-            .commit_tagged(store.begin(None).expect("begin"), [0; 32])
-            .expect("tag genesis");
+        let store = host_store(FREE);
         let seals = Arc::new(BlockSeals::default());
         let block_env = BlockEnv {
             number: U256::from(1),

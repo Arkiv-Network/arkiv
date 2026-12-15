@@ -34,5 +34,5 @@ metrics.workspace = true
 
 [dev-dependencies]
 arkiv-interfaces = { workspace = true, features = ["conformance"] }
-# The real engine, so the store states are checked on it as well as on MemStore.
+# The real engine, the store the tests run on.
 arkiv-golemdb.workspace = true
