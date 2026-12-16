@@ -89,7 +89,6 @@ const BURSTS: [(Caller, &str); 2] = [
 /// client for it and the account the bursts read.
 async fn ready(node: NodeBuilder) -> (Node, ArkivClient<impl Provider + Clone + use<>>, Address) {
     let mut node = node
-        .golemdb_store()
         .block_time(format!("{}ms", BLOCK_TIME.as_millis()))
         .spawn();
     let signer: PrivateKeySigner = DEV_KEY_0.parse().unwrap();

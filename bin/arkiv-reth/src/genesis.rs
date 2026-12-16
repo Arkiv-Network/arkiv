@@ -151,7 +151,7 @@ mod tests {
         );
     }
 
-    /// With the field set nothing is rebuilt: limits the in-memory store
+    /// With the field set nothing is rebuilt: limits an in-memory GolemDB
     /// rejects still parse.
     #[test]
     fn prefilled_skips_the_in_memory_rebuild() {
@@ -172,8 +172,7 @@ mod tests {
         assert!(NodeChainSpecParser::parse(&text(&both)).is_ok());
     }
 
-    /// A file for an experimental store, without GolemDB's settings, keeps
-    /// reth's own block 0.
+    /// A file without GolemDB's settings keeps reth's own block 0.
     #[test]
     fn without_golemdb_settings_block_0_is_reths() {
         let (node, file) = specs(|g| {

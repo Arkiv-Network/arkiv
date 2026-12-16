@@ -51,7 +51,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::Semaphore;
-use tracing::{info, warn};
+use tracing::info;
 
 /// An example for the error messages.
 const PATH_EXAMPLE: &str = "ARKIV_STORE_PATH=/var/lib/arkiv/golemdb";
@@ -59,62 +59,22 @@ const PATH_EXAMPLE: &str = "ARKIV_STORE_PATH=/var/lib/arkiv/golemdb";
 /// Open the store Arkiv's state lives in. There is exactly one, and it holds
 /// every entity, the query index and the minting nonces.
 ///
-/// Exactly one of two variables names it:
-/// - `ARKIV_STORE_PATH` (`path`) is GolemDB's directory. It must be absolute
-///   or start with `~`, the home directory; otherwise it is taken as written.
-/// - `ARKIV_EXPERIMENTAL_STORE` (`experimental`) is for tests: `memory` is the
-///   in-process reference store, gone when the process is. Of the genesis
-///   file's GolemDB settings it takes only the price list.
+/// `ARKIV_STORE_PATH` (`path`) names it: GolemDB's directory. It must be
+/// absolute or start with `~`, the home directory; a relative path is refused.
 ///
 /// GolemDB is created with the settings of the chain `spec` describes.
-fn open_store(
-    spec: &ArkivChainSpec,
-    path: Option<OsString>,
-    experimental: Option<OsString>,
-) -> eyre::Result<HostStore> {
-    if experimental.is_some() && std::env::var_os("ARKIV_STORE_HISTORY").is_some() {
-        warn!(target: "arkiv-reth", "ARKIV_STORE_HISTORY is ignored: only GolemDB prunes");
-    }
-    match (path, experimental) {
-        (Some(path), None) => {
-            let path = expand_home(path.into())?;
-            eyre::ensure!(
-                path.is_absolute(),
-                "ARKIV_STORE_PATH={}: the GolemDB directory must be an absolute path, such as \
-                 {PATH_EXAMPLE} or ~/arkiv/golemdb",
-                path.display()
-            );
-            open_golemdb(&path, spec)
-        }
-        (None, Some(store)) => match store.to_str() {
-            Some("memory") => {
-                info!(target: "arkiv-reth", "Arkiv state in-process, lost when the node stops");
-                // The genesis file's price list, as GolemDB would keep it. A
-                // file without one leaves the store unpriced, and the node
-                // refuses to start on it.
-                let store = match spec.golemdb() {
-                    Some(golemdb) => arkiv_interfaces::store::reference::MemStore::with_pricing(
-                        arkiv_interfaces::store::PricingModel {
-                            version: 1,
-                            golemdb_code_version: golemdb.metering.golemdb_code_version,
-                            host_code_version: golemdb.metering.host_code_version,
-                            weights: Arc::new(golemdb.metering.weights.clone()),
-                        },
-                    ),
-                    None => arkiv_interfaces::store::reference::MemStore::new(),
-                };
-                Ok(Arc::new(store))
-            }
-            _ => eyre::bail!(
-                "ARKIV_EXPERIMENTAL_STORE={}: use memory",
-                store.to_string_lossy()
-            ),
-        },
-        (None, None) => eyre::bail!("no store is named; set {PATH_EXAMPLE}, the GolemDB directory"),
-        (Some(_), Some(_)) => eyre::bail!(
-            "ARKIV_STORE_PATH and ARKIV_EXPERIMENTAL_STORE are both set; a node has one store"
-        ),
-    }
+fn open_store(spec: &ArkivChainSpec, path: Option<OsString>) -> eyre::Result<HostStore> {
+    let Some(path) = path else {
+        eyre::bail!("no store is named; set {PATH_EXAMPLE}, the GolemDB directory");
+    };
+    let path = expand_home(path.into())?;
+    eyre::ensure!(
+        path.is_absolute(),
+        "ARKIV_STORE_PATH={}: the GolemDB directory must be an absolute path, such as \
+         {PATH_EXAMPLE} or ~/arkiv/golemdb",
+        path.display()
+    );
+    open_golemdb(&path, spec)
 }
 
 /// `path` with a leading `~` (`~` or `~/…`) replaced by the home directory, as
@@ -330,26 +290,19 @@ fn main() {
     // runtime of its own, and tokio refuses to drop one from async code, which
     // a failed open would.
     let path = std::env::var_os("ARKIV_STORE_PATH");
-    let experimental = std::env::var_os("ARKIV_EXPERIMENTAL_STORE");
-    // GolemDB is the store whose genesis root block 0's header carries.
-    let on_golemdb = path.is_some();
-    // GolemDB prices every call from its genesis weights; the in-memory mock
-    // reports no work, and the placeholder op cost stands in for it.
-    let op_cost = if on_golemdb {
-        OpCost::FromStore
-    } else {
-        OpCost::Placeholder
-    };
+    // GolemDB prices every call from its genesis weights.
+    let op_cost = OpCost::FromStore;
     let store = Arc::new(OnceLock::<HostStore>::new());
     let open = move |spec: &ArkivChainSpec| {
         store
             .get_or_init(|| {
-                tokio::task::block_in_place(|| open_store(spec, path.clone(), experimental.clone()))
-                    .unwrap_or_else(|err| {
+                tokio::task::block_in_place(|| open_store(spec, path.clone())).unwrap_or_else(
+                    |err| {
                         // A setup mistake, so the message alone: no backtrace.
                         eprintln!("Error: {err:#}");
                         std::process::exit(1);
-                    })
+                    },
+                )
             })
             .clone()
     };
@@ -360,9 +313,7 @@ fn main() {
     // (`import`, `stage`, `re-execute`) the same executor and consensus the node
     // uses.
     let mut cli = Cli::<genesis::NodeChainSpecParser, ArkivArgs>::parse();
-    if on_golemdb {
-        cli.apply_node_command(|node| download_gaps(&mut node.engine));
-    }
+    cli.apply_node_command(|node| download_gaps(&mut node.engine));
     let result = cli.run_with_components::<ArkivNode>(
         move |spec| {
             (
@@ -422,9 +373,7 @@ fn main() {
                 .prefilled_block_zero_state_root()
                 .map(|_| chain.prefill_genesis_hash().0);
             let launcher = builder.engine_api_launcher().with_provider_builder(
-                ArkivProviderBuilder::new(store.clone(), seals.clone())
-                    .check_genesis_root(on_golemdb)
-                    .prefill(prefill),
+                ArkivProviderBuilder::new(store.clone(), seals.clone()).prefill(prefill),
             );
             let handle = builder
                 .launch_with(DebugNodeLauncher::new(launcher))
@@ -517,8 +466,8 @@ mod tests {
     }
 
     /// Why `open_store` refused, for a call that must not open anything.
-    fn refusal(path: Option<OsString>, experimental: Option<OsString>) -> String {
-        match open_store(&spec(None), path, experimental) {
+    fn refusal(path: Option<OsString>) -> String {
+        match open_store(&spec(None), path) {
             Ok(_) => panic!("a store opened"),
             Err(error) => error.to_string(),
         }
@@ -530,7 +479,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         for name in ["my dir", "run#1", "a%2Fb?x"] {
             let path = dir.path().join(name);
-            open_store(&spec(Some(golemdb("keccak-256"))), set(&path), None).expect(name);
+            open_store(&spec(Some(golemdb("keccak-256"))), set(&path)).expect(name);
             assert!(path.is_dir(), "{name}");
         }
     }
@@ -630,7 +579,7 @@ mod tests {
 
         let spec = genesis::NodeChainSpecParser::parse(path).unwrap();
         let dir = tempfile::TempDir::new().unwrap();
-        let store = open_store(&spec, set(dir.path().join("golemdb")), None).unwrap();
+        let store = open_store(&spec, set(dir.path().join("golemdb"))).unwrap();
         let model = store.pricing_snapshot(store.head()).unwrap().model;
         assert_eq!(*model.weights, weights);
         assert_eq!(model.golemdb_code_version, metering["golemdb_code_version"]);
@@ -671,7 +620,7 @@ mod tests {
     #[test]
     fn golemdb_needs_an_absolute_path() {
         for relative in ["", "golemdb", "~user/x"] {
-            let error = refusal(set(relative), None);
+            let error = refusal(set(relative));
             assert!(error.contains("absolute path"), "{relative}: {error}");
         }
     }
@@ -689,29 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn exactly_one_store_is_named() {
-        assert!(refusal(None, None).contains("no store is named"));
-        let error = refusal(set("/srv/golemdb"), set("memory"));
-        assert!(error.contains("both set"), "{error}");
-    }
-
-    #[test]
-    fn the_experimental_store_is_memory() {
-        assert!(open_store(&spec(None), None, set("memory")).is_ok());
-    }
-
-    /// A typo is not taken for some other store.
-    #[test]
-    fn an_unknown_experimental_store_is_refused() {
-        for unknown in [
-            "",
-            "Memory",
-            "redis://127.0.0.1:6379",
-            "golemdb",
-            "/srv/golemdb",
-        ] {
-            let error = refusal(None, set(unknown));
-            assert!(error.contains("use memory"), "{unknown}: {error}");
-        }
+    fn a_store_must_be_named() {
+        assert!(refusal(None).contains("no store is named"));
     }
 }

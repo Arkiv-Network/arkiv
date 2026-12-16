@@ -118,9 +118,9 @@ impl CostModel for PlaceholderCost {
 
 /// The operation costs a node charges on top of its store's receipts.
 ///
-/// [`PlaceholderCost`] stands in for stores that price nothing: the in-memory
-/// store and Valkey report a cost of 0 on every call. GolemDB prices every
-/// call with the weights of its genesis, so a node on it charges those alone.
+/// [`PlaceholderCost`] stands in for a store that prices nothing. GolemDB prices
+/// every call with the weights of its genesis, so a node on it charges those
+/// alone.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OpCost {
     /// The provisional per-op schedule of [`PlaceholderCost`].

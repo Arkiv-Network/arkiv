@@ -1,8 +1,8 @@
-//! `GolemDbStore` against the shared store contract: part one only.
+//! `GolemDbStore` against the shared store contract.
 //!
 //! Part two of the suite asserts features GolemDB does not implement yet; see
-//! [`run_part_two`](arkiv_interfaces::store::conformance::run_part_two). As
-//! they land, their assertions move to part one and so start running here.
+//! [`run_part_two`](arkiv_interfaces::store::conformance::run_part_two). It
+//! runs only when asked. As they land, their assertions move to part one.
 
 use arkiv_golemdb::{
     CellLimits, Genesis, GolemDbConfig, GolemDbStore, HashAlgorithm, PricingConfig, RecordLimits,
@@ -52,4 +52,10 @@ fn new_store() -> GolemDbStore {
 #[test]
 fn conformance_part_one() {
     conformance::run_part_one(&new_store);
+}
+
+#[test]
+#[ignore = "features GolemDB does not implement yet; each moves to part one as it lands"]
+fn conformance_part_two() {
+    conformance::run_part_two(&new_store);
 }
