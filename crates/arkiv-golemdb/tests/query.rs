@@ -334,11 +334,11 @@ fn a_query_with_the_typeof_operator_matches_the_records_whose_attribute_has_that
     );
 }
 
-/// GolemDB stores a `key` as the 32 fixed bytes a `bytes32` is, so it cannot
-/// tell the two apart. For now `typeof(attr) = key` is the `bytes32` presence
-/// test, so it and `typeof(attr) = bytes32` both find both.
+/// A `key` and a `bytes32` are different types, even holding the same 32
+/// bytes: `typeof` and a value predicate each find only their own.
 #[test]
-fn typeof_key_and_typeof_bytes32_both_find_both() {
+#[ignore = "GolemDB has no key type: it stores a key as a bytes32, so it cannot tell the two apart"]
+fn a_key_and_a_bytes32_are_different_types() {
     let dir = TempDir::new().unwrap();
     let store = store_with(
         &dir,
@@ -354,19 +354,25 @@ fn typeof_key_and_typeof_bytes32_both_find_both() {
                 2,
                 vec![Attribute::new(
                     "parent",
-                    AttributeValue::Bytes32([0xbb; 32]),
+                    AttributeValue::Bytes32([0xaa; 32]),
                 )],
             ),
         ],
     );
 
-    for text in ["typeof(parent) = key", "typeof(parent) = bytes32"] {
-        assert_eq!(matched(&store, filter(text)), [1, 2], "{text}");
+    let bytes = "aa".repeat(32);
+    for (text, entity) in [
+        ("typeof(parent) = key".to_string(), 1),
+        ("typeof(parent) = bytes32".to_string(), 2),
+        (format!("parent = key(0x{bytes})"), 1),
+        (format!("parent = bytes32(0x{bytes})"), 2),
+    ] {
+        assert_eq!(matched(&store, filter(&text)), [entity], "{text}");
         assert_eq!(
             store
-                .count(None, &filter(text), None)
+                .count(None, &filter(&text), None)
                 .map(|count| count.into_value()),
-            Ok(2),
+            Ok(1),
             "{text}"
         );
     }
@@ -465,7 +471,7 @@ fn a_between_includes_both_bounds() {
 }
 
 /// The shapes `arkiv_query` sends: bounded to live entities by an AND, and
-/// ORs. A NOT has no GolemDB counterpart.
+/// ORs.
 #[test]
 fn a_count_combines_predicates() {
     let dir = TempDir::new().unwrap();
@@ -488,9 +494,33 @@ fn a_count_combines_predicates() {
         Ok(3),
         "an AND of an OR, answered as written"
     );
+}
+
+/// `NOT` is the full complement: it matches every entity the predicate does
+/// not, including those without the attribute, with another type there, or
+/// with the attribute unindexed.
+#[test]
+#[ignore = "GolemDB v1.0.0, the version Arkiv pins, has no `NOT`"]
+fn not_matches_every_entity_the_predicate_does_not() {
+    let dir = TempDir::new().unwrap();
+    let mut entities = mixed_team_attribute();
+    entities.push(entity_with(
+        5,
+        vec![Attribute::unindexed(
+            "team",
+            AttributeValue::Str("red".into()),
+        )],
+    ));
+    let store = store_with(&dir, &entities);
+
+    let text = "NOT (team = str('red'))";
+    // 2 is blue, 3 has no `team`, 4 has an `i32` one, 5 has it unindexed.
+    assert_eq!(matched(&store, filter(text)), [2, 3, 4, 5]);
     assert_eq!(
-        count("NOT (team = str('red'))"),
-        Err(StoreError::NotImplemented)
+        store
+            .count(None, &filter(text), None)
+            .map(|count| count.into_value()),
+        Ok(4)
     );
 }
 

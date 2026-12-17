@@ -50,14 +50,17 @@ active-entity set.
 dropped state as a generic `-32603` internal error, not as one of the
 query error codes.
 
-GolemDB is the only store, in every deployment and every test. The e2e `NOT`
-test is ignored until GolemDB answers it.
+GolemDB is the only store, in every deployment and every test. The `NOT`
+tests are ignored until GolemDB answers them.
 
 **Where:**
-- [`node`, crates/arkiv-golemdb/src/convert/query.rs:125](../crates/arkiv-golemdb/src/convert/query.rs#L125)
-- [`store_failure`, crates/arkiv-reth-rpc/src/lib.rs:200-205](../crates/arkiv-reth-rpc/src/lib.rs#L200-L205)
+- [`node`, crates/arkiv-golemdb/src/convert/query.rs:122](../crates/arkiv-golemdb/src/convert/query.rs#L122)
+- [`store_failure`, crates/arkiv-reth-rpc/src/lib.rs:267](../crates/arkiv-reth-rpc/src/lib.rs#L267)
 - e2e `NOT` test, ignored: `not_queries_over_a_live_node` in
   [bin/arkiv-reth/tests/e2e.rs](../bin/arkiv-reth/tests/e2e.rs)
+- GolemDB `NOT` test, ignored, with entities that lack the attribute, hold
+  another type or hold it unindexed: `not_matches_every_entity_the_predicate_does_not` in
+  [crates/arkiv-golemdb/tests/query.rs](../crates/arkiv-golemdb/tests/query.rs)
 
 **Tasks:**
 - [ ] Decide how GolemDB answers `NOT`: native support in GolemDB, or
@@ -68,7 +71,7 @@ test is ignored until GolemDB answers it.
       GolemDB answers it.
 
 **Done when:** `NOT (rank = u256(30))` on a GolemDB-backed node returns the
-full complement, and `not_queries_over_a_live_node` passes.
+full complement, and both `NOT` tests pass.
 
 ---
 
@@ -87,23 +90,27 @@ so the adapter cannot tell them apart:
 - `typeof(x) = bytes32` also finds `key`-typed attributes, and for now
   `typeof(x) = key` is mapped to the same `bytes32` presence test, so it also
   finds `bytes32`-typed attributes.
+- A `key`-typed attribute reads back as `bytes32`.
 
 **Where:**
-- [`leaf`, crates/arkiv-golemdb/src/convert/query.rs:137-157](../crates/arkiv-golemdb/src/convert/query.rs#L137-L157)
-- Adapter test asserting both `typeof`s find both types: `typeof_key_and_typeof_bytes32_both_find_both` in
-  [crates/arkiv-golemdb/tests/query.rs](../crates/arkiv-golemdb/tests/query.rs)
+- [`leaf`, crates/arkiv-golemdb/src/convert/query.rs:138](../crates/arkiv-golemdb/src/convert/query.rs#L138)
+- GolemDB tests, ignored: `a_key_and_a_bytes32_are_different_types` in
+  [crates/arkiv-golemdb/tests/query.rs](../crates/arkiv-golemdb/tests/query.rs), and
+  `a_key_cell_reads_back_as_key` in
+  [crates/arkiv-golemdb/src/tests.rs](../crates/arkiv-golemdb/src/tests.rs)
 
 **Tasks:**
 - [ ] Give `key` its own type in GolemDB, or carry the Arkiv type alongside
       the value so the adapter can filter on it.
 - [x] Make `typeof(x) = key` answerable. For now it is the `bytes32` presence
       test, so it is answered but also matches `bytes32`-typed attributes.
-- [ ] Add a GolemDB test: an entity with a `bytes32` attribute and one with a
+- [x] Add a GolemDB test: an entity with a `bytes32` attribute and one with a
       `key` attribute holding the same bytes; each typed query finds only its
-      own.
+      own. It is ignored until GolemDB tells the two apart.
 
 **Done when:** `key` and `bytes32` predicates never match each other's
-attributes on GolemDB, and `typeof(x) = key` works.
+attributes on GolemDB, `typeof(x) = key` works, a `key` attribute reads back
+as `key`, and both tests pass.
 
 ---
 

@@ -303,9 +303,10 @@ fn golemdb_system_keys_hold_no_record() {
     }
 }
 
-/// GolemDB has no key type: only the entity's own `$key` comes back as `KEY`.
+/// A `key` cell reads back as a `KEY`, the type it was written with.
 #[test]
-fn other_key_cells_read_back_as_bytes32() {
+#[ignore = "GolemDB has no key type: it stores a key as a bytes32 and reads it back as one"]
+fn a_key_cell_reads_back_as_key() {
     let dir = TempDir::new().unwrap();
     let store = open(&dir);
     let branch = store.begin(None).unwrap();
@@ -314,7 +315,7 @@ fn other_key_cells_read_back_as_bytes32() {
         .create(branch, RecordKey([1; 32]), cells, None)
         .unwrap();
     let record = read(&store, ReadTarget::Branch(branch), 1).unwrap();
-    assert_eq!(record.cell("ref").unwrap().type_id, TypeId::BYTES32);
+    assert_eq!(record.cell("ref").unwrap().type_id, TypeId::KEY);
 }
 
 /// GolemDB takes a `BOOL` of 0 or 1 only, which is why Arkiv stores
