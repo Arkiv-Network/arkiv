@@ -36,6 +36,7 @@ fn config() -> GolemDbConfig {
             HashAlgorithm::Keccak256,
             limits,
             record_limits,
+            0,
             None,
             PricingConfig::zero(),
         ),
@@ -464,8 +465,8 @@ fn a_between_includes_both_bounds() {
     }
 }
 
-/// The shapes `arkiv_query` sends: bounded to live entities by an AND, and
-/// ORs. A NOT has no GolemDB counterpart.
+/// The shapes `arkiv_query` sends: bounded to live entities by an AND, ORs
+/// and NOTs.
 #[test]
 fn a_count_combines_predicates() {
     let dir = TempDir::new().unwrap();
@@ -488,9 +489,11 @@ fn a_count_combines_predicates() {
         Ok(3),
         "an AND of an OR, answered as written"
     );
+    assert_eq!(count("NOT (team = str('red'))"), Ok(1));
     assert_eq!(
-        count("NOT (team = str('red'))"),
-        Err(StoreError::NotImplemented)
+        count("$expiresAt > u64(500) AND NOT (team = str('red') OR team = str('green'))"),
+        Ok(1),
+        "a NOT after an AND's first child, as arkiv_query bounds one"
     );
 }
 

@@ -28,7 +28,7 @@
 
 use alloy_consensus::Header;
 use alloy_primitives::{Address, B256, BlockHash, BlockNumber, Bytes, StorageKey, StorageValue};
-use arkiv_interfaces::store::{SegmentAddress, SegmentOrdinal, SegmentRow, Store as _, StoreError};
+use arkiv_interfaces::store::{SegmentOrdinal, SegmentRow, Store as _, StoreError};
 use arkiv_reth_statemanager::{
     AccountReadError, GolemAccounts, HostStore, StoredAccount, segments,
 };
@@ -83,9 +83,10 @@ impl ArkivStateProvider {
 
     /// Mark this as the latest state, not one block's.
     ///
-    /// GolemDB can read only its newest commit. When a block is committed
-    /// before an account read, the read fails. For the latest state it then
-    /// runs once more, at the new commit. For one block's state it stays failed.
+    /// GolemDB reads a past commit only while its history window holds it.
+    /// When the blocks committed before an account read push its commit out of
+    /// the window, the read fails. For the latest state it then runs once
+    /// more, at the new head. For one block's state it stays failed.
     pub const fn following_head(mut self) -> Self {
         self.follows_head = true;
         self
@@ -171,9 +172,9 @@ impl BlockHashReader for ArkivStateProvider {
     /// From the `blocks` segment, by the height's ordinal.
     ///
     /// `None` outside the segment -- a height below its first row or above
-    /// its last. There is no longer a fallback to reth: this node does not
-    /// write reth's database, so the only thing behind it is the genesis
-    /// allocation.
+    /// its last, or one older than the store keeps. There is no longer a
+    /// fallback to reth: this node does not write reth's database, so the
+    /// only thing behind it is the genesis allocation.
     fn block_hash(&self, number: BlockNumber) -> ProviderResult<Option<B256>> {
         let Some(base) = self.blocks_base()? else {
             return Ok(None);
@@ -322,28 +323,16 @@ impl HashedPostStateProvider for ArkivStateProvider {
 }
 
 impl ArkivStateProvider {
-    /// A row of the `blocks` segment, by ordinal.
+    /// A row of the `blocks` segment, by ordinal, if the store keeps it.
     fn block_row(&self, ordinal: SegmentOrdinal) -> ProviderResult<Option<SegmentRow>> {
-        self.store
-            .segment_get(segments::BLOCKS, SegmentAddress::Ordinal(ordinal))
-            .map_err(|e| {
-                ProviderError::other(std::io::Error::other(format!(
-                    "golemdb segment_get(blocks, #{ordinal}): {e:?}"
-                )))
-            })
+        crate::blocks::block_row(&self.store, ordinal)
     }
 
     /// The block number of the segment's first row, resolved once.
     fn blocks_base(&self) -> ProviderResult<Option<BlockNumber>> {
-        if let Some(base) = self.blocks_base.get() {
-            return Ok(Some(*base));
-        }
-        let Some(row) = self.block_row(0)? else {
-            return Ok(None);
-        };
-        let base = decode_row(&row)?.number;
-        let _ = self.blocks_base.set(base);
-        Ok(Some(base))
+        crate::blocks::blocks_base(&self.store, &self.blocks_base, |row| {
+            Ok(decode_row(row)?.number)
+        })
     }
 }
 
@@ -368,11 +357,13 @@ mod tests {
     use arkiv_interfaces::entity_records::{MAX_RECORD_CELLS, MAX_RECORD_INDEXED_CELLS};
     use arkiv_interfaces::store::CommitId;
     use arkiv_reth_statemanager::{GenesisAccount, seed_genesis};
+    use tempfile::TempDir;
 
     const ALICE: Address = Address::repeat_byte(0xaa);
 
-    /// A GolemDB store with Alice holding `balance`, and the commit it is at.
-    fn store_with_alice(balance: u64) -> (HostStore, CommitId) {
+    /// A GolemDB store in `dir`, keeping `window` commits besides the head,
+    /// with Alice holding `balance`, and the commit it is at.
+    fn store_with_alice(dir: &TempDir, window: u64, balance: u64) -> (HostStore, CommitId) {
         let limit = |bytes: usize| u32::try_from(bytes).unwrap();
         let config = arkiv_golemdb::GolemDbConfig {
             host_schemas: vec![],
@@ -387,12 +378,15 @@ mod tests {
                     max_cells: MAX_RECORD_CELLS as u64,
                     max_indexed_cells: MAX_RECORD_INDEXED_CELLS as u64,
                 },
+                0,
                 None,
                 arkiv_golemdb::PricingConfig::zero(),
             ),
             segments: vec![],
         };
-        let store: HostStore = Arc::new(arkiv_golemdb::GolemDbStore::open_memory(&config).unwrap());
+        let pruning = Some(arkiv_golemdb::PruningConfig::new(window));
+        let store: HostStore =
+            Arc::new(arkiv_golemdb::GolemDbStore::open(dir.path(), &config, pruning).unwrap());
         let alice = GenesisAccount {
             address: ALICE,
             balance: U256::from(balance),
@@ -418,8 +412,19 @@ mod tests {
     }
 
     #[test]
-    fn the_latest_state_reads_at_the_new_head_when_a_block_lands_first() {
-        let (store, tip) = store_with_alice(5);
+    fn one_blocks_state_reads_its_commit_while_the_window_holds_it() {
+        let dir = TempDir::new().unwrap();
+        let (store, commit) = store_with_alice(&dir, 1, 5);
+        let block = state_at(&store, commit);
+
+        commit_block(&store);
+        assert_eq!(balance(&block).unwrap(), U256::from(5));
+    }
+
+    #[test]
+    fn the_latest_state_reads_at_the_new_head_when_its_commit_leaves_the_window() {
+        let dir = TempDir::new().unwrap();
+        let (store, tip) = store_with_alice(&dir, 0, 5);
         let latest = state_at(&store, tip).following_head();
         assert_eq!(balance(&latest).unwrap(), U256::from(5));
 
@@ -428,8 +433,9 @@ mod tests {
     }
 
     #[test]
-    fn one_blocks_state_is_refused_when_a_block_lands_first() {
-        let (store, commit) = store_with_alice(5);
+    fn one_blocks_state_is_refused_when_its_commit_leaves_the_window() {
+        let dir = TempDir::new().unwrap();
+        let (store, commit) = store_with_alice(&dir, 0, 5);
         let block = state_at(&store, commit);
         assert_eq!(balance(&block).unwrap(), U256::from(5));
 

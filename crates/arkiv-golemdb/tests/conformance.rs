@@ -31,6 +31,7 @@ fn config() -> GolemDbConfig {
             HashAlgorithm::Keccak256,
             limits,
             record_limits,
+            0,
             None,
             PricingConfig::zero(),
         ),

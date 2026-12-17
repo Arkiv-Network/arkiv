@@ -14,9 +14,11 @@ mod query;
 pub(crate) use query::{arkiv_query_result, count_op, golemdb_budget, query_op};
 
 /// Every form of "this branch or commit is stale" becomes `HandleInvalid`: the
-/// caller re-opens over the new head and executes again. Rolling back past the
-/// first frame is `HandleInvalid` too, as Arkiv's `Store::rollback` specifies.
-/// A full store is a machine failure, not a verdict, so it is `Internal`.
+/// caller re-opens over the new head and executes again. A read at a commit
+/// the history window has left, or not reached yet, is one. Rolling back past
+/// the first frame is `HandleInvalid` too, as Arkiv's `Store::rollback`
+/// specifies. A full store is a machine failure, not a verdict, so it is
+/// `Internal`, as is history metadata GolemDB cannot read.
 pub(crate) fn store_error(error: ApiError) -> StoreError {
     match error {
         ApiError::NotImplemented { .. } => StoreError::NotImplemented,
@@ -37,8 +39,13 @@ pub(crate) fn store_error(error: ApiError) -> StoreError {
         | ApiError::Conflict
         | ApiError::Sealed
         | ApiError::CommitUnavailable { .. }
+        | ApiError::CommitInFuture { .. }
+        | ApiError::CommitOutsideHistory { .. }
         | ApiError::NoFrameToRollback => StoreError::HandleInvalid,
-        ApiError::StoreFull | ApiError::Internal { .. } => StoreError::Internal,
+        ApiError::Pruned => StoreError::Pruned,
+        ApiError::StoreFull
+        | ApiError::InvalidHistoryMetadata { .. }
+        | ApiError::Internal { .. } => StoreError::Internal,
         // `ApiError` is non-exhaustive, so the compiler requires this arm: an
         // error GolemDB adds later is a machine failure until it is mapped.
         _ => StoreError::Internal,

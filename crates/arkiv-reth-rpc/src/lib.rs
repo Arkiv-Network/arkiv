@@ -695,6 +695,7 @@ mod tests {
                     max_cells: MAX_RECORD_CELLS as u64,
                     max_indexed_cells: MAX_RECORD_INDEXED_CELLS as u64,
                 },
+                0,
                 None,
                 arkiv_golemdb::PricingConfig::zero(),
             ),

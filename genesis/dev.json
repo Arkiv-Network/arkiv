@@ -31,8 +31,9 @@
           "max_cells": 39,
           "max_indexed_cells": 36
         },
+        "min_retention": 256,
         "metering": {
-          "golemdb_code_version": 1,
+          "golemdb_code_version": 2,
           "host_code_version": 1,
           "weights": {
             "write.admission.base": 1,
@@ -54,6 +55,7 @@
             "read.key": 1,
             "read.cell": 1,
             "read.cell_scan": 1,
+            "read.commit_set": 1,
             "read.byte": 1,
             "read.term": 1,
             "read.base": 1,

@@ -2,9 +2,9 @@
 //!
 //! Nothing is rearranged: an `And`, `Or` or `Not` becomes the same node over
 //! the same children, in the same order, so the store answers the query
-//! exactly as it was written. A store that cannot express a node, as GolemDB
-//! cannot `Not`, refuses the query rather than being handed an equivalent it
-//! can run. Each leaf becomes one [`Predicate`] on its attribute's cell.
+//! exactly as it was written. A store that cannot express a node refuses the
+//! query rather than being handed an equivalent it can run. Each leaf becomes
+//! one [`Predicate`] on its attribute's cell.
 
 use alloc::boxed::Box;
 

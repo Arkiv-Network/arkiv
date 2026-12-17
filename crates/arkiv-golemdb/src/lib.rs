@@ -3,11 +3,13 @@
 //! It translates; what GolemDB lacks is [`StoreError::NotImplemented`], with
 //! two placeholders: record versions are always 0 and `branch_hash` is a
 //! constant. Once another branch commits, an older branch is dead: the adapter
-//! reports it and never retries or rebases it. Reads are at the head only, as
-//! GolemDB keeps no history yet. Segments, the append-only rows of blocks,
-//! transactions and receipts, are GolemDB immutable data; so are commit tags,
-//! in a segment of the adapter's own, `commit_tags`. A row's ordinal by its
-//! key, and a commit's range of ordinals, are not implemented yet.
+//! reports it and never retries or rebases it. A record reads at any commit
+//! in the history window, but queries and counts run at the head only.
+//! Segments, the append-only rows of blocks, transactions and receipts, are
+//! GolemDB immutable data; so are commit tags, in a segment of the adapter's
+//! own, `commit_tags`. Their rows last as long as their commit's history: a
+//! store that prunes drops them with it. A row's ordinal by its key, and a
+//! commit's range of ordinals, are not implemented yet.
 //!
 //! A commit is durable once it returns; a branch not yet committed is lost
 //! when the store closes or the process dies. Dropping the last clone closes
@@ -126,7 +128,9 @@ impl core::fmt::Debug for GolemDbStore {
 impl GolemDbStore {
     /// Open `directory`, creating it with `config` if it is new. Only one
     /// process may open a directory. `pruning` is how many past commits to
-    /// keep, `None` all; it may change between opens.
+    /// keep, `None` all; it may change between opens. It covers segment rows
+    /// and commit tags as well as state: GolemDB keeps them as long as their
+    /// commit's history.
     ///
     /// A read that finds every MDBX reader slot held waits for one.
     pub fn open(
@@ -568,8 +572,9 @@ impl Store for GolemDbStore {
     }
 }
 
-/// Tags and roots stay for every commit, though state reads at the head only:
-/// the retention window is the head alone, so a tag found for an older commit
+/// Tags and roots stay as long as their commit's history, though state is
+/// served at the head only, the one commit GolemDB queries: the retention
+/// window is the head alone, so a tag found for an older commit
 /// does not make its state readable. GolemDB keeps no changesets.
 impl StoreExt for GolemDbStore {
     fn commit_tagged(&self, root: BranchId, tag: [u8; 32]) -> Result<CommitId, StoreError> {

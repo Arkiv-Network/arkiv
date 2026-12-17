@@ -390,6 +390,7 @@ impl Inner {
             for (key, row) in rows {
                 let ordinal = segment.rows.len() as SegmentOrdinal;
                 segment.rows.push(row);
+                // A reused key moves to the newest row.
                 if let Some(key) = key {
                     segment.by_key.insert(key, ordinal);
                 }
@@ -420,11 +421,6 @@ impl Inner {
         if self.branch_state(branch)?.sealed.is_none() {
             return Err(StoreError::NotSealed);
         }
-        if let Some(key) = key
-            && self.key_taken(branch, segment, key)?
-        {
-            return Err(StoreError::AlreadyExists);
-        }
 
         // The ordinal a commit would give this row: what is committed already,
         // plus what this branch has staged ahead of it. Exact rather than
@@ -446,29 +442,6 @@ impl Inner {
             .or_default()
             .push((key, row));
         Ok(committed + staged)
-    }
-
-    /// Whether `key` is already bound in `segment`, committed or staged on this
-    /// branch. Another branch's staged key is not a conflict: it may never
-    /// commit, and only one branch can.
-    fn key_taken(
-        &self,
-        branch: BranchId,
-        segment: &str,
-        key: SegmentKey,
-    ) -> Result<bool, StoreError> {
-        if self
-            .segments
-            .get(segment)
-            .is_some_and(|data| data.by_key.contains_key(&key))
-        {
-            return Ok(true);
-        }
-        Ok(self
-            .branch_state(branch)?
-            .staged_segments
-            .get(segment)
-            .is_some_and(|rows| rows.iter().any(|(staged, _)| *staged == Some(key))))
     }
 
     fn segment_get(
@@ -702,10 +675,11 @@ impl Inner {
     }
 
     fn commit_by_tag(&self, tag: [u8; 32]) -> Result<Option<CommitId>, StoreError> {
+        // The newest commit under the tag: a reused tag moves.
         Ok(self
             .commits
             .iter()
-            .position(|snapshot| snapshot.tag == Some(tag))
+            .rposition(|snapshot| snapshot.tag == Some(tag))
             .map(|index| CommitId(index as u64)))
     }
 

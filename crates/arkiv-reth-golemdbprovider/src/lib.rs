@@ -18,6 +18,7 @@
 //!
 //! [`BlockchainProvider`]: reth_provider::providers::BlockchainProvider
 
+mod blocks;
 pub mod state;
 pub mod state_root;
 
@@ -1401,39 +1402,19 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
         })
     }
 
-    /// The `blocks` row at `ordinal`, or `None` past the end of the segment.
+    /// The `blocks` row at `ordinal`, or `None` past the end of the segment
+    /// or before the oldest row the store keeps.
     fn block_row_at(&self, ordinal: SegmentOrdinal) -> ProviderResult<Option<SegmentRow>> {
-        self.store
-            .segment_get(segments::BLOCKS, SegmentAddress::Ordinal(ordinal))
-            .map_err(|e| {
-                ProviderError::other(std::io::Error::other(format!(
-                    "golemdb segment_get(blocks, #{ordinal}): {e:?}"
-                )))
-            })
+        blocks::block_row(&self.store, ordinal)
     }
 
-    /// The block number of the `blocks` segment's first row.
-    ///
-    /// One row is appended per committed block and ordinals are dense, so a
-    /// height is `ordinal + base` and an ordinal is `height - base`. The base
-    /// is not necessarily genesis or one: a node that began appending partway
-    /// through a chain has its own first block sitting at ordinal 0, and every
-    /// block before it exists only in reth's database.
-    ///
-    /// Read once and kept, because ordinal 0 cannot change — a row provably
-    /// cannot move, which is why appends require a sealed branch. An empty
-    /// segment answers `None` and is not cached, so the first block to arrive
-    /// sets the base.
+    /// The block number of the `blocks` segment's first row, so a height is
+    /// `ordinal + base`; see [`blocks`]. Every block before it exists only in
+    /// reth's database.
     fn blocks_base(&self) -> ProviderResult<Option<BlockNumber>> {
-        if let Some(base) = self.blocks_base.get() {
-            return Ok(Some(*base));
-        }
-        let Some(row) = self.block_row_at(0)? else {
-            return Ok(None);
-        };
-        let base = Self::header_of_row(&row)?.number();
-        let _ = self.blocks_base.set(base);
-        Ok(Some(base))
+        blocks::blocks_base(&self.store, &self.blocks_base, |row| {
+            Ok(Self::header_of_row(row)?.number())
+        })
     }
 
     /// The block number the store's head commit holds, if it holds one.

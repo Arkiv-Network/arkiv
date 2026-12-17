@@ -25,6 +25,7 @@ fn config() -> GolemDbConfig {
             HashAlgorithm::Keccak256,
             limits,
             record_limits,
+            0,
             None,
             PricingConfig::zero(),
         ),
@@ -77,7 +78,7 @@ fn both_backends_use_and_expose_the_persisted_pricing_model() {
         assert_eq!(snapshot.commit_id, CommitId::GENESIS);
         assert_eq!(snapshot.model.version, 1);
         assert_eq!(snapshot.model.host_code_version, 1);
-        assert_eq!(snapshot.model.golemdb_code_version, 1);
+        assert_eq!(snapshot.model.golemdb_code_version, 2);
         assert_eq!(*snapshot.model.weights, config.genesis.metering.weights);
         assert_eq!(FeeSchedule::from_model(&snapshot.model).unwrap().c_idx, 65);
         let branch = store.begin(None).unwrap();
@@ -159,6 +160,11 @@ fn stage(store: &GolemDbStore, n: u8) -> BranchId {
 
 fn open(dir: &TempDir) -> GolemDbStore {
     GolemDbStore::open(dir.path(), &config(), None).unwrap()
+}
+
+/// A store that keeps `window` commits of history besides the head.
+fn open_with_window(dir: &TempDir, window: u64) -> GolemDbStore {
+    GolemDbStore::open(dir.path(), &config(), Some(PruningConfig::new(window))).unwrap()
 }
 
 fn cell(kind: CellKind, type_id: TypeId, value: &[u8]) -> Cell {
@@ -389,14 +395,27 @@ fn a_stale_branch_is_dead() {
     assert_eq!(store.head(), CommitId(1));
 }
 
+/// A branch starts at the head only. A read at an older commit is answered
+/// while the history window holds it; one outside the window, or past the
+/// head, is as stale as a branch over an older commit.
 #[test]
-fn no_branch_or_read_over_an_older_commit() {
+fn no_branch_over_an_older_commit_nor_a_read_outside_history() {
     let dir = TempDir::new().unwrap();
     let store = open(&dir);
     let first = commit_record(&store, 1);
-    commit_record(&store, 2);
+    let second = commit_record(&store, 2);
 
     assert_eq!(store.begin(Some(first)), Err(StoreError::HandleInvalid));
+    assert!(read(&store, ReadTarget::Commit(first), 1).is_ok());
+    assert_eq!(
+        read(&store, ReadTarget::Commit(CommitId(second.0 + 1)), 1).map(|_| ()),
+        Err(StoreError::HandleInvalid)
+    );
+
+    drop(store);
+    let store = open_with_window(&dir, 1);
+    commit_record(&store, 3);
+    assert!(read(&store, ReadTarget::Commit(second), 2).is_ok());
     assert_eq!(
         read(&store, ReadTarget::Commit(first), 1).map(|_| ()),
         Err(StoreError::HandleInvalid)
@@ -598,28 +617,68 @@ fn appends_need_a_sealed_branch() {
     );
 }
 
-/// A key names one row: a second row under it is refused, whether the first
-/// is staged or committed.
+/// A reused key names the newest row, whether the older one is staged or
+/// committed. The older rows keep their ordinals.
 #[test]
-fn a_segment_key_names_one_row() {
+fn a_reused_segment_key_names_the_newest_row() {
     let dir = TempDir::new().unwrap();
     let store = open(&dir);
-    let key = Some(SegmentKey([7; 32]));
-    let branch = store.begin(None).unwrap();
-    store.seal(branch).unwrap();
-    store.segment_append(branch, SEGMENT, key, row(0)).unwrap();
-    assert_eq!(
-        store.segment_append(branch, SEGMENT, key, row(1)),
-        Err(StoreError::AlreadyExists)
-    );
-    store.commit(branch).unwrap();
+    let key = SegmentKey([7; 32]);
+    let append = |rows: &[u8]| {
+        let branch = store.begin(None).unwrap();
+        store.seal(branch).unwrap();
+        for &n in rows {
+            store
+                .segment_append(branch, SEGMENT, Some(key), row(n))
+                .unwrap();
+        }
+        store.commit(branch).unwrap();
+    };
 
-    let branch = store.begin(None).unwrap();
-    store.seal(branch).unwrap();
+    append(&[0, 1]);
+    let named = || store.segment_get(SEGMENT, SegmentAddress::Key(key));
+    assert_eq!(named(), Ok(Some(row(1))));
+    append(&[2]);
+    assert_eq!(named(), Ok(Some(row(2))));
     assert_eq!(
-        store.segment_append(branch, SEGMENT, key, row(1)),
-        Err(StoreError::AlreadyExists)
+        store.segment_get(SEGMENT, SegmentAddress::Ordinal(0)),
+        Ok(Some(row(0)))
     );
+}
+
+/// Outside the history window, a row is `Pruned` by ordinal and absent by
+/// key, and so are a commit's rows and its tag.
+#[test]
+fn rows_outside_the_history_window_are_pruned() {
+    let dir = TempDir::new().unwrap();
+    let store = open_with_window(&dir, 1);
+    let key = SegmentKey([7; 32]);
+    let commit = |n: u8, key: Option<SegmentKey>| {
+        let branch = stage(&store, n);
+        if key.is_some() {
+            store.segment_append(branch, SEGMENT, key, row(n)).unwrap();
+        }
+        store.commit_tagged(branch, [n; 32]).unwrap()
+    };
+    let pruned = commit(1, Some(key));
+    let kept = commit(2, None);
+    commit(3, None);
+
+    assert_eq!(
+        store.segment_get(SEGMENT, SegmentAddress::Ordinal(0)),
+        Err(StoreError::Pruned)
+    );
+    assert_eq!(
+        store.segment_get(SEGMENT, SegmentAddress::Key(key)),
+        Ok(None)
+    );
+    assert_eq!(
+        store.segment_rows_of(SEGMENT, pruned),
+        Err(StoreError::Pruned)
+    );
+    assert_eq!(store.commit_by_tag([1; 32]), Ok(None));
+    assert_eq!(store.segment_rows_of(SEGMENT, kept), Ok(vec![row(2)]));
+    assert_eq!(store.commit_by_tag([2; 32]), Ok(Some(kept)));
 }
 
 /// A row goes only to a segment the host declared, with that segment's column
@@ -676,23 +735,19 @@ fn a_commit_keeps_its_tag_and_its_root() {
     assert_eq!(store.commit_hash(CommitId(0)), Err(StoreError::NotFound));
 }
 
-/// A tag names one commit. A refused tag leaves the branch usable, and it
-/// still commits with a single row.
+/// A reused tag names the newest commit. The older commit keeps it, read
+/// from the commit.
 #[test]
-fn a_tag_names_one_commit() {
+fn a_reused_tag_names_the_newest_commit() {
     let dir = TempDir::new().unwrap();
     let store = open(&dir);
     let first = store.commit_tagged(stage(&store, 1), [9; 32]).unwrap();
-    let branch = stage(&store, 2);
-    assert_eq!(
-        store.commit_tagged(branch, [9; 32]),
-        Err(StoreError::AlreadyExists)
-    );
+    let second = store.commit_tagged(stage(&store, 2), [9; 32]).unwrap();
 
-    let second = store.commit_tagged(branch, [8; 32]).unwrap();
     assert_eq!(second, CommitId(first.0 + 1));
-    assert_eq!(store.tag_of(second), Ok(Some([8; 32])));
-    assert_eq!(store.commit_by_tag([9; 32]), Ok(Some(first)));
+    assert_eq!(store.commit_by_tag([9; 32]), Ok(Some(second)));
+    assert_eq!(store.tag_of(first), Ok(Some([9; 32])));
+    assert_eq!(store.tag_of(second), Ok(Some([9; 32])));
 }
 
 /// Tags and roots are read back from disk after a reopen, both ways.

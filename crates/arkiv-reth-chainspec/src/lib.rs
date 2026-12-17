@@ -570,6 +570,7 @@ mod tests {
                 HashAlgorithm::Blake3,
                 limits,
                 record_limits,
+                256,
                 None,
                 serde_json::from_value(arkiv(|_| {})["golemdb"]["metering"].clone()).unwrap()
             ))

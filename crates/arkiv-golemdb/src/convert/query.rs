@@ -2,26 +2,26 @@
 //! [`QueryOp`](golemdb::QueryOp) and [`CountOp`](golemdb::CountOp), as far as
 //! GolemDB can express them, and GolemDB's page back as a [`QueryResult`].
 //!
-//! The filter crosses node for node: an `And` or `Or` is GolemDB's own, over
-//! the same children in the same order, and each predicate is one leaf. A
+//! The filter crosses node for node: an `And`, `Or` or `Not` is GolemDB's own,
+//! over the same children in the same order, and each predicate is one leaf. A
 //! `Between` is one `Range` leaf, both sides included.
 //! Nothing is merged or rearranged, so GolemDB runs the query as it was
-//! written. What has no counterpart is [`StoreError::NotImplemented`], as the
-//! rest of the adapter reports what GolemDB lacks:
-//!
-//! - a `Not`: GolemDB has no NOT;
-//! - [`Filter::All`], and an `And` or `Or` with no child: GolemDB has no filter
-//!   for every record, or for none.
+//! written. Both take a `Not` as the full complement: a record lacking the
+//! attribute a leaf under it tests, holding it under another type, or holding
+//! it as a field, matches the `Not`. What has no counterpart is
+//! [`StoreError::NotImplemented`], as the rest of the adapter reports what
+//! GolemDB lacks: [`Filter::All`], and an `And` or `Or` with no child. GolemDB
+//! has no filter for every record, or for none.
 //!
 //! A sort is GolemDB's own, of the one key it takes, and orders as [`Sort`]
 //! specifies: the cell read as one type, a record without a value of it below
 //! every value, and ties in GolemDB's own order, the order the records were
 //! created in.
 //!
-//! A query keeps well within GolemDB's cap of 64 nested `And`/`Or` levels: the
-//! parser builds a chain of one connective as one node and refuses a query
-//! nesting `AND`/`OR` more than four levels, and the RPC's live-entity bound
-//! adds one.
+//! A query keeps well within GolemDB's cap of 64 nested `And`/`Or`/`Not`
+//! levels: the parser builds a chain of one connective as one node, refuses a
+//! query nesting `AND`/`OR` more than four levels or parentheses and `NOT` more
+//! than 32, and the RPC's live-entity bound adds one.
 
 use std::ops::Bound::{Excluded, Included, Unbounded};
 
@@ -118,8 +118,9 @@ fn node(filter: &Filter) -> Result<golemdb::Filter, StoreError> {
         Filter::Predicate(predicate) => leaf(predicate),
         Filter::And(children) => children_of(children).map(golemdb::Filter::And),
         Filter::Or(children) => children_of(children).map(golemdb::Filter::Or),
-        // GolemDB has no NOT, and no filter for every record.
-        Filter::Not(_) | Filter::All => Err(StoreError::NotImplemented),
+        Filter::Not(child) => Ok(golemdb::Filter::Not(Box::new(node(child)?))),
+        // GolemDB has no filter for every record.
+        Filter::All => Err(StoreError::NotImplemented),
     }
 }
 
@@ -466,12 +467,12 @@ mod tests {
             (Some(Budget(7)), golemdb::Budget::Limited(7)),
         ] {
             assert_eq!(
-                query_op(&arkiv, budget).unwrap().budget,
+                query_op(&arkiv, budget).unwrap().requested_budget(),
                 expected,
                 "{budget:?}"
             );
             assert_eq!(
-                count_op(&arkiv.filter, budget).unwrap().budget,
+                count_op(&arkiv.filter, budget).unwrap().requested_budget(),
                 expected,
                 "{budget:?}"
             );
@@ -481,10 +482,10 @@ mod tests {
     #[test]
     fn an_offset_of_zero_is_no_offset() {
         let op = query_op(&query(u64_is("n", CompareOp::Eq, 1)), None).unwrap();
-        assert_eq!(op.offset, None);
-        assert_eq!(op.limit, Some(10));
-        assert_eq!(op.projection, None);
-        assert!(!op.with_total);
+        assert_eq!(op.request().offset, None);
+        assert_eq!(op.request().limit, Some(10));
+        assert_eq!(op.request().projection, None);
+        assert!(!op.request().with_total);
     }
 
     #[test]
@@ -496,7 +497,11 @@ mod tests {
             (CompareOp::Gte, Included(7), Unbounded),
         ] {
             let converted = query_op(&query(u64_is("n", op, 7)), None).unwrap();
-            assert_eq!(converted.filter, u64_range("n", lower, upper), "{op:?}");
+            assert_eq!(
+                converted.request().filter,
+                u64_range("n", lower, upper),
+                "{op:?}"
+            );
         }
     }
 
@@ -514,7 +519,10 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(converted.filter, u64_range("n", Included(3), Included(7)));
+        assert_eq!(
+            converted.request().filter,
+            u64_range("n", Included(3), Included(7))
+        );
 
         let converted = query_op(
             &query(between(
@@ -530,7 +538,7 @@ mod tests {
             field: cell_name("level"),
             bounds: Bounds::new(I32, Included(-5), Included(5)),
         };
-        assert_eq!(converted.filter, expected);
+        assert_eq!(converted.request().filter, expected);
     }
 
     /// Every indexed type is ordered, the non-numeric ones included: each
@@ -565,7 +573,10 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                query_op(&query(arkiv.clone()), None).unwrap().filter,
+                query_op(&query(arkiv.clone()), None)
+                    .unwrap()
+                    .request()
+                    .filter,
                 expected,
                 "{arkiv:?}"
             );
@@ -580,7 +591,7 @@ mod tests {
             field: cell_name("level"),
             value: EqValue::of(I32, -5),
         };
-        assert_eq!(converted.filter, expected);
+        assert_eq!(converted.request().filter, expected);
     }
 
     #[test]
@@ -590,7 +601,7 @@ mod tests {
             field: cell_name("name"),
             prefix: "ab".into(),
         };
-        assert_eq!(query_op(&arkiv, None).unwrap().filter, expected);
+        assert_eq!(query_op(&arkiv, None).unwrap().request().filter, expected);
     }
 
     /// Arkiv's index rules hold anywhere in the tree: under a `Not`, the query
@@ -617,6 +628,33 @@ mod tests {
         }
     }
 
+    /// A `Not` is GolemDB's own, over its child converted, alone or nested.
+    #[test]
+    fn a_not_is_golemdbs_not() {
+        let golemdb_not = |filter| golemdb::Filter::Not(Box::new(filter));
+        let converted = |filter| {
+            query_op(&query(filter), None)
+                .unwrap()
+                .request()
+                .filter
+                .clone()
+        };
+        assert_eq!(
+            converted(not(u64_is("n", CompareOp::Eq, 1))),
+            golemdb_not(u64_leaf("n", 1))
+        );
+        assert_eq!(
+            converted(Filter::And(vec![
+                str_is("color", CompareOp::Eq, "blue"),
+                not(not(u64_is("n", CompareOp::Eq, 1))),
+            ])),
+            golemdb::Filter::And(vec![
+                str_leaf("color", "blue"),
+                golemdb_not(golemdb_not(u64_leaf("n", 1))),
+            ])
+        );
+    }
+
     #[test]
     fn a_filter_golemdb_cannot_express_is_not_implemented() {
         let blue = || str_is("color", CompareOp::Eq, "blue");
@@ -628,11 +666,7 @@ mod tests {
                 "an empty and beside another child",
                 Filter::Or(vec![blue(), Filter::And(vec![])]),
             ),
-            ("not", not(blue())),
-            (
-                "a not inside an and",
-                Filter::And(vec![blue(), not(blue())]),
-            ),
+            ("no record, as a not of every record", not(Filter::All)),
             (
                 "a prefix inside a character",
                 predicate("name", CompareOp::Prefix, TypeId::STR, &[0xc3]),
@@ -664,12 +698,14 @@ mod tests {
         assert_eq!(
             query_op(&sorted_by_n(TypeId::U64, SortDirection::Descending), None)
                 .unwrap()
+                .request()
                 .sort,
             [golemdb::SortKey::desc("n", U64)]
         );
         assert_eq!(
             query_op(&sorted_by_n(TypeId::STR, SortDirection::Ascending), None)
                 .unwrap()
+                .request()
                 .sort,
             [golemdb::SortKey::asc("n", Str)]
         );
@@ -677,6 +713,7 @@ mod tests {
         assert_eq!(
             query_op(&sorted_by_n(TypeId::KEY, SortDirection::Ascending), None)
                 .unwrap()
+                .request()
                 .sort,
             [golemdb::SortKey::asc("n", Bytes32)]
         );
@@ -691,8 +728,8 @@ mod tests {
     }
 
     /// A converted filter finds the cells the adapter wrote, and its page and
-    /// count read back as Arkiv's. The op runs without its limit, so the page
-    /// holds every match.
+    /// count read back as Arkiv's. The page's limit is above the three records
+    /// written, so the page holds every match.
     #[test]
     fn a_converted_filter_finds_what_was_written() {
         let dir = TempDir::new().unwrap();
@@ -711,6 +748,7 @@ mod tests {
                 HashAlgorithm::Keccak256,
                 limits,
                 record_limits,
+                0,
                 None,
                 PricingConfig::zero(),
             ),
@@ -737,8 +775,7 @@ mod tests {
 
         let found = |filter: Filter| {
             let arkiv = query(filter);
-            let mut op = query_op(&arkiv, None).unwrap().with_total();
-            op.limit = None;
+            let op = query_op(&arkiv, None).unwrap().with_total();
             let page = store.database.query(None, op).into_result().unwrap();
             let result = arkiv_query_result(&page).unwrap();
             let count = store.count(None, &arkiv.filter, None).unwrap().into_value();
@@ -789,6 +826,17 @@ mod tests {
             ])),
             [1, 3],
             "and of an or, as written rather than distributed"
+        );
+        assert_eq!(found(not(al())), [2], "not");
+        assert_eq!(
+            found(not(str_is("other", CompareOp::Eq, "x"))),
+            [1, 2, 3],
+            "not of a cell no record has"
+        );
+        assert_eq!(
+            found(Filter::And(vec![at_least_three(), not(al())])),
+            [2],
+            "a not after an and's first child"
         );
     }
 }

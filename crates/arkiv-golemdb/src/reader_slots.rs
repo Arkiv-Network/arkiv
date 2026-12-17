@@ -126,6 +126,15 @@ impl<R: ReadTransaction> ReadTransaction for SlotRead<R> {
         self.read.get(table, key)
     }
 
+    fn with_value<T>(
+        &self,
+        table: Table,
+        key: &[u8],
+        inspect: impl FnOnce(Option<&[u8]>) -> T,
+    ) -> Result<T> {
+        self.read.with_value(table, key, inspect)
+    }
+
     fn cursor(&self, table: Table, key: &[u8]) -> Result<Self::Cursor<'_>> {
         self.read.cursor(table, key)
     }

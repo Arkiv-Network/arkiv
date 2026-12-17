@@ -1234,8 +1234,7 @@ async fn query_words_as_attribute_names_over_a_live_node() {
 /// `NOT` is the only negation, and it is the full complement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn not_queries_over_a_live_node() {
-    // In memory: GolemDB has no NOT.
-    let (_node, client, caller) = spawn_dev_in_memory(DEV_KEY_0).await;
+    let (_node, client, caller) = spawn_dev(DEV_KEY_0).await;
     let k = create_ranked_entities(&client, caller).await;
     let expect =
         |idxs: &[usize]| -> BTreeSet<String> { idxs.iter().map(|i| k[*i].clone()).collect() };

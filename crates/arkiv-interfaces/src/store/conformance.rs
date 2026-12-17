@@ -83,6 +83,8 @@ pub fn run_part_one<S: StoreExt>(store_generator: &dyn Fn() -> S) {
     block_lifecycle_in_frames(store_generator);
     projection_limits_returned_cells(store_generator);
     query_and_intersects_its_children(store_generator);
+    query_not_excludes_matches(store_generator);
+    query_presence_matches_records_carrying_the_attribute(store_generator);
     query_sorts_ascending_and_descending(store_generator);
     query_sort_puts_records_without_a_value_below_every_value(store_generator);
     query_offset_alone_skips_the_first_matches(store_generator);
@@ -102,12 +104,12 @@ pub fn run_part_one<S: StoreExt>(store_generator: &dyn Fn() -> S) {
     a_committed_row_reads_back_by_ordinal(store_generator);
     a_committed_row_reads_back_by_key(store_generator);
     ordinals_are_dense_and_in_append_order(store_generator);
-    a_duplicate_key_is_refused_and_overwrites_nothing(store_generator);
+    a_reused_key_names_the_newest_row(store_generator);
     a_discarded_branchs_rows_never_appear(store_generator);
     rows_of_returns_that_commits_rows_in_order(store_generator);
     segments_are_independent_of_each_other(store_generator);
     a_batch_append_matches_one_at_a_time(store_generator);
-    a_batch_with_a_duplicate_name_is_refused(store_generator);
+    a_batch_reusing_a_name_binds_the_later_row(store_generator);
 }
 
 /// Run the assertions on features **not yet implemented on GolemDB**, against
@@ -147,9 +149,7 @@ pub fn run_part_two<S: StoreExt>(store_generator: &dyn Fn() -> S) {
     // than refusing it.
     patch_may_not_remove_last_cell(store_generator); // I do not understand this
 
-    // Queries: GolemDB has no `Filter::Not` and no `Filter::All`.
-    query_not_excludes_matches(store_generator);
-    query_presence_matches_records_carrying_the_attribute(store_generator);
+    // Queries: GolemDB has no `Filter::All`.
     query_pages_with_offset_and_limit(store_generator);
     query_reports_total_matched_beyond_the_page(store_generator);
 
@@ -2499,8 +2499,9 @@ fn ordinals_are_dense_and_in_append_order<S: Store>(store_generator: &dyn Fn() -
     }
 }
 
-/// A duplicate key is refused, and the row already bound to it is untouched.
-fn a_duplicate_key_is_refused_and_overwrites_nothing<S: Store>(store_generator: &dyn Fn() -> S) {
+/// A reused key names the newest row, whether the older one is committed or
+/// staged on the same branch. Each older row stays readable by its ordinal.
+fn a_reused_key_names_the_newest_row<S: Store>(store_generator: &dyn Fn() -> S) {
     let store = store_generator();
     let key = segment_key(1);
 
@@ -2511,25 +2512,26 @@ fn a_duplicate_key_is_refused_and_overwrites_nothing<S: Store>(store_generator: 
     store.commit(first).unwrap();
 
     let second = sealed_branch(&store);
-    assert_eq!(
-        store.segment_append(second, "transactions", Some(key), row(b"replacement")),
-        Err(StoreError::AlreadyExists),
-    );
-    // Also within one branch, before anything has committed.
-    let third = sealed_branch(&store);
-    store
-        .segment_append(third, "transactions", Some(segment_key(2)), row(b"a"))
-        .unwrap();
-    assert_eq!(
-        store.segment_append(third, "transactions", Some(segment_key(2)), row(b"b")),
-        Err(StoreError::AlreadyExists),
-    );
+    let ordinals = [b"replacement".as_slice(), b"again"].map(|body| {
+        store
+            .segment_append(second, "transactions", Some(key), row(body))
+            .unwrap()
+    });
+    store.commit(second).unwrap();
 
+    assert_eq!(ordinals, [1, 2]);
     assert_eq!(
         store.segment_get("transactions", SegmentAddress::Key(key)),
-        Ok(Some(row(b"original"))),
-        "the bound row survived the refused append",
+        Ok(Some(row(b"again"))),
+        "the key names the newest row",
     );
+    for (ordinal, expected) in [(0, b"original".as_slice()), (1, b"replacement")] {
+        assert_eq!(
+            store.segment_get("transactions", SegmentAddress::Ordinal(ordinal)),
+            Ok(Some(row(expected))),
+            "row {ordinal} lost its name but not its place",
+        );
+    }
 }
 
 /// Rows staged on a branch that never commits are gone with it, and the key
@@ -2727,37 +2729,31 @@ fn a_batch_append_matches_one_at_a_time<S: Store>(store_generator: &dyn Fn() -> 
     );
 }
 
-/// A batch carrying a name twice is refused, and discarding the branch is what
-/// removes whatever it had staged.
-///
-/// The batch is not atomic on purpose — see `segment_append_many`. What must
-/// hold is that a refused batch cannot reach a reader, and discarding is the
-/// remedy a caller already has for a block it cannot complete.
-fn a_batch_with_a_duplicate_name_is_refused<S: Store>(store_generator: &dyn Fn() -> S) {
+/// A batch carrying a name twice appends both rows and binds the name to the
+/// later one, as two single appends would.
+fn a_batch_reusing_a_name_binds_the_later_row<S: Store>(store_generator: &dyn Fn() -> S) {
     let store = store_generator();
     let branch = sealed_branch(&store);
 
-    let refused = store.segment_append_many(
+    let ordinals = store.segment_append_many(
         branch,
         &[
             ("blocks", Some(segment_key(1)), row(b"first")),
             ("blocks", Some(segment_key(1)), row(b"again")),
         ],
     );
-    assert_eq!(refused, Err(StoreError::AlreadyExists));
+    assert_eq!(ordinals, Ok(vec![0, 1]));
+    let committed = store.commit(branch).unwrap();
 
-    store.discard(branch).unwrap();
-    let quiet = store.begin(None).unwrap();
-    let committed = store.commit(quiet).unwrap();
     assert_eq!(
         store.segment_rows_of("blocks", committed),
-        Ok(vec![]),
-        "the discarded branch took the refused batch with it",
+        Ok(vec![row(b"first"), row(b"again")]),
+        "both rows are appended",
     );
     assert_eq!(
         store.segment_get("blocks", SegmentAddress::Key(segment_key(1))),
-        Ok(None),
-        "and the name it claimed is free again",
+        Ok(Some(row(b"again"))),
+        "and the name is the later row's",
     );
 }
 

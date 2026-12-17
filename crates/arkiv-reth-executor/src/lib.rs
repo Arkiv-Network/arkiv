@@ -1998,6 +1998,7 @@ mod tests {
                 max_indexed_cells: arkiv_interfaces::entity_records::MAX_RECORD_INDEXED_CELLS
                     as u64,
             },
+            0,
             None,
             pricing,
         );

@@ -37,7 +37,7 @@ format under `config.arkiv.golemdb`, with a required `metering` object:
 
 ```json
 {
-  "golemdb_code_version": 1,
+  "golemdb_code_version": 2,
   "host_code_version": 1,
   "weights": {
     "write.record.create": 0,
@@ -52,7 +52,7 @@ format under `config.arkiv.golemdb`, with a required `metering` object:
 ```
 
 This excerpt omits other engine weights: both shipped files explicitly list all
-32 GolemDB weights and all six host weights. In `dev.json` engine prices are all
+33 GolemDB weights and all six host weights. In `dev.json` engine prices are all
 1 as an initial nonzero baseline, and host values preserve existing storage
 charges. In `example.json` every value differs from every other, so a test can
 tell that each one reaches the node under its own name; they are illustrative.
@@ -90,6 +90,16 @@ migration of existing chain state provided.
 Experimental MemStore and Valkey receive the genesis model explicitly in memory.
 They do not persist or update pricing models and are not consensus backends.
 Unconfigured stores fail pricing inspection; test fixtures must supply values.
+
+### History retention
+
+`config.arkiv.golemdb.min_retention` is the fewest past blocks every node of
+the chain keeps; both shipped files set 256. A node keeps every block unless
+`ARKIV_STORE_HISTORY` names a window, and it refuses a window below this
+minimum. The window covers blocks, transactions and receipts as well as state:
+GolemDB keeps them as long as their commit's history, so a node serves no block
+older than its window. GolemDB commits the value at genesis, so changing it
+changes the genesis hash.
 
 ## 3. Target file format (partly planned)
 

@@ -774,6 +774,12 @@ pub enum StoreError {
     Conflict,
     /// No pricing model was explicitly configured for this store.
     PricingUnavailable,
+    /// The row was committed, but it is older than the store keeps.
+    ///
+    /// A store that prunes its history answers this for a segment row read by
+    /// ordinal, or a commit's rows, from before its retention window. A row
+    /// read by key answers `None` instead: the name is no longer bound.
+    Pruned,
     Internal,
 }
 
@@ -985,8 +991,10 @@ pub trait Store: core::fmt::Debug {
     /// are only legal *after* [`seal`](Self::seal): the roots are fixed by
     /// then, so a row provably cannot move one.
     ///
-    /// `key`, if given, must be unique within the segment; a duplicate is
-    /// [`StoreError::AlreadyExists`] and never overwrites a row.
+    /// `key`, if given, names the row. A row appended later under the same
+    /// key, on this branch or after a later commit, takes the name over: a
+    /// read by key finds the newest row, and the older one stays readable by
+    /// its ordinal.
     ///
     /// Default: [`StoreError::NotImplemented`].
     fn segment_append(
@@ -1037,6 +1045,9 @@ pub trait Store: core::fmt::Debug {
     }
 
     /// Read a committed row by position or by name. `None` if no such row.
+    ///
+    /// A row older than the store keeps is [`StoreError::Pruned`] by
+    /// position, and `None` by name.
     ///
     /// Default: [`StoreError::NotImplemented`].
     fn segment_get(
@@ -1115,14 +1126,17 @@ pub trait StoreExt: Store {
     /// cannot express. The store attaches no meaning to the tag; it only has
     /// to keep it consistent with retention trimming, which is why this lives
     /// store-side rather than in a host map that could disagree after a crash.
+    ///
+    /// A tag already in use moves to this commit, as a reused segment key
+    /// does.
     fn commit_tagged(&self, root: BranchId, tag: [u8; 32]) -> Result<CommitId, StoreError>;
 
     /// **\[ext R1\]** Resolve a tag back to its commit.
     ///
     /// A store may keep tags longer than state, as it keeps a commit's segment
-    /// rows: GolemDB answers for every commit but holds only the head's state.
-    /// A host that reads state at the commit checks [`retention`](Self::retention)
-    /// first.
+    /// rows: GolemDB answers for every commit in its history, but Arkiv reads
+    /// its state at the head only. A host that reads state at the commit checks
+    /// [`retention`](Self::retention) first.
     fn commit_by_tag(&self, tag: [u8; 32]) -> Result<Option<CommitId>, StoreError>;
 
     /// **\[ext R1\]** The tag a commit was committed under, if it had one. Like
