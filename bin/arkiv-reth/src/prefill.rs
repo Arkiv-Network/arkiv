@@ -7,11 +7,12 @@
 //! arkiv-reth node    --chain genesis.json                                  # block 1 onwards
 //! ```
 //!
-//! Before all that, `--max-lifetime N` caps every entity's `$expiresAt` at
-//! block `N`, rewriting the archives' parts in place:
+//! Before all that, `--cap-expiry` caps every entity's `$expiresAt` at the
+//! genesis file's `host.arkiv.max_lifetime`, rewriting the archives' parts in
+//! place:
 //!
 //! ```text
-//! arkiv-reth prefill --chain genesis.json --archives set.json --max-lifetime 7884000
+//! arkiv-reth prefill --chain genesis.json --archives set.json --cap-expiry
 //! ```
 //!
 //! The store is GolemDB's directory, `--store` or `ARKIV_STORE_PATH` as for the
@@ -30,6 +31,7 @@ use arkiv_prefill::{
 };
 use arkiv_reth_chainspec::{ArkivChainSpec, ArkivChainSpecParser};
 use arkiv_reth_statemanager::{GenesisAccount, HostStore, StoreState, classify};
+use arkiv_tokenomics::FeeSchedule;
 use clap::Parser;
 use eyre::{Context, bail, ensure};
 use reth_cli::chainspec::ChainSpecParser;
@@ -51,19 +53,20 @@ pub(crate) struct PrefillCommand {
     /// Commit block 0 instead of archives. Only once every archive is in.
     #[arg(long)]
     finalize: bool,
-    /// Cap every entity's `$expiresAt` at this block, rewriting the parts in
-    /// place, instead of prefilling. Prefilled entities live from block 0, so
+    /// Cap every entity's `$expiresAt` at the genesis file's
+    /// `host.arkiv.max_lifetime`, rewriting the parts in place, instead of
+    /// prefilling. Prefilled entities live from block 0, so
     /// this is their longest lifetime. If a part changes, a
     /// `prefilledBlockZeroStateRoot` in the genesis file is removed: the
     /// archives must be prefilled again, into an empty store.
-    #[arg(long, value_name = "BLOCKS", conflicts_with = "finalize")]
-    max_lifetime: Option<u64>,
+    #[arg(long, conflicts_with = "finalize")]
+    cap_expiry: bool,
     /// GolemDB's directory, as the node takes it.
     #[arg(
         long,
         env = "ARKIV_STORE_PATH",
         value_name = "DIR",
-        required_unless_present = "max_lifetime"
+        required_unless_present = "cap_expiry"
     )]
     store: Option<OsString>,
 }
@@ -85,7 +88,13 @@ impl PrefillCommand {
         let spec = ArkivChainSpecParser::parse(&text)
             .wrap_err_with(|| format!("parse the genesis file {chain}"))?;
         let archives = open_set(&self.archives)?;
-        if let Some(max) = self.max_lifetime {
+        if self.cap_expiry {
+            let Some(golemdb) = spec.golemdb() else {
+                bail!("{chain} has no config.arkiv.golemdb, so no max_lifetime to cap at");
+            };
+            let max = FeeSchedule::from_weights(&golemdb.metering.weights)
+                .map_err(|e| eyre::eyre!("{chain}: {e:?}"))?
+                .max_lifetime;
             return self.cap(out, &text, &archives, max);
         }
         let store = crate::open_store(&spec, self.store.clone())?;
@@ -335,7 +344,7 @@ mod tests {
                 chain: self.path("genesis.json"),
                 archives: self.path("set.json"),
                 finalize,
-                max_lifetime: None,
+                cap_expiry: false,
                 store: Some(self.path(store).into_os_string()),
             }
         }
@@ -468,7 +477,7 @@ mod tests {
     /// Capping after a finalize rewrites the over-long entity, drops the stale
     /// root, and a fresh prefill finalizes to a new block 0 the node accepts.
     #[test]
-    fn max_lifetime_caps_expiries_and_block_zero_is_recomputed() {
+    fn cap_expiry_caps_expiries_and_block_zero_is_recomputed() {
         let setup = Setup::new();
         setup.run("golemdb", false).unwrap();
         setup.run("golemdb", true).unwrap();
@@ -476,10 +485,16 @@ mod tests {
             .unwrap()
             .genesis_hash();
 
-        let cap = |max| {
+        let finalized = setup.genesis();
+        let cap = |max: u64| {
+            let genesis = finalized.replace(
+                r#""host.arkiv.max_lifetime": 7884000"#,
+                &format!(r#""host.arkiv.max_lifetime": {max}"#),
+            );
+            std::fs::write(setup.path("genesis.json"), genesis).unwrap();
             let mut out = Vec::new();
             PrefillCommand {
-                max_lifetime: Some(max),
+                cap_expiry: true,
                 store: None,
                 ..setup.command("unused", false)
             }
