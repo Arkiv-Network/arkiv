@@ -80,6 +80,7 @@ pub fn run_part_one<S: StoreExt>(store_generator: &dyn Fn() -> S) {
     genesis_lands_as_the_first_commit(store_generator);
     genesis_refuses_to_apply_twice(store_generator);
     genesis_is_all_or_nothing(store_generator);
+    genesis_is_readable_at_its_commit(store_generator);
     block_lifecycle_in_frames(store_generator);
     projection_limits_returned_cells(store_generator);
     query_and_intersects_its_children(store_generator);
@@ -137,8 +138,7 @@ pub fn run_part_two<S: StoreExt>(store_generator: &dyn Fn() -> S) {
     failed_commit_leaves_the_branch_usable(store_generator);
     failed_commit_writes_no_changeset(store_generator);
 
-    // History: GolemDB reads at the head only.
-    genesis_is_readable_at_its_commit(store_generator);
+    // A branch held open while another commits: dead on GolemDB.
     branch_reads_its_origin_not_the_head(store_generator);
 
     // `branch_hash`: a constant on GolemDB.

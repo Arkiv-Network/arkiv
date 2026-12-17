@@ -79,8 +79,8 @@ async fn spawn_dev_with(
 }
 
 /// A node that mines a block when a transaction arrives and none in between,
-/// so the test decides where each block ends. GolemDB keeps only the head's
-/// state, and this is how a test reads the state between two blocks on it.
+/// so the test decides where each block ends. GolemDB queries at its head
+/// only, and this is how a test queries the state between two blocks on it.
 async fn spawn_dev_mining_on_demand(
     key: &str,
 ) -> (
@@ -1257,8 +1257,8 @@ async fn not_queries_over_a_live_node() {
 /// moved on, GolemDB refuses the cursor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cursors_page_through_the_matches_over_a_live_node() {
-    // A later page is read at the first page's block, and GolemDB keeps only
-    // the head's state. So blocks come only with a transaction here, and the
+    // A later page is read at the first page's block, and GolemDB queries at
+    // its head only. So blocks come only with a transaction here, and the
     // head stands still while a query is paged through.
     let builder = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))
         .golemdb_store()
@@ -1477,7 +1477,7 @@ async fn write_path_ops_over_a_live_node() {
 /// an entity that has expired still reads as it was in the blocks before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn historical_reads_and_block_timing_over_a_live_node() {
-    // In memory: it reads older blocks, and GolemDB keeps only the head's state.
+    // In memory: it queries older blocks, and GolemDB queries at its head only.
     let (_node, client, caller) = spawn_dev_in_memory(DEV_KEY_0).await;
 
     let entity_key = |nonce| {

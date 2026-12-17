@@ -422,6 +422,37 @@ fn no_branch_over_an_older_commit_nor_a_read_outside_history() {
     );
 }
 
+/// Retention is the commits a record reads at: every one in an archive, the
+/// window behind the head in a store that prunes, and once pruning has swept,
+/// never more than the history left, even reopened as an archive.
+#[test]
+fn retention_is_the_history_a_record_reads_at() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let first = commit_record(&store, 1);
+    let head = commit_record(&store, 2);
+    assert_eq!(store.retention(), (CommitId(0), head));
+    drop(store);
+
+    // GolemDB sweeps a due commit at the latest 50 commits on.
+    let store = open_with_window(&dir, 1);
+    for n in 3..60 {
+        commit_record(&store, n);
+    }
+    let head = commit_record(&store, 60);
+    assert_eq!(store.retention(), (CommitId(head.0 - 1), head));
+    drop(store);
+
+    let store = open(&dir);
+    let (oldest, _) = store.retention();
+    assert!(oldest > first, "pruned history stays gone: {oldest:?}");
+    assert!(read(&store, ReadTarget::Commit(oldest), 1).is_ok());
+    assert_eq!(
+        read(&store, ReadTarget::Commit(CommitId(oldest.0 - 1)), 1).map(|_| ()),
+        Err(StoreError::HandleInvalid)
+    );
+}
+
 #[test]
 fn a_commit_publishes_the_sealed_root() {
     let dir = TempDir::new().unwrap();
@@ -932,6 +963,8 @@ fn a_failed_commit_leaves_no_tag_row() {
             options,
         )
         .unwrap(),
+        pruning: None,
+        history_floor: CommitId(0),
     };
     let branch = store.begin(None).unwrap();
     for n in 0..10 {

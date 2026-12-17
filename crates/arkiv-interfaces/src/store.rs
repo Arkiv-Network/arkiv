@@ -1134,8 +1134,7 @@ pub trait StoreExt: Store {
     /// **\[ext R1\]** Resolve a tag back to its commit.
     ///
     /// A store may keep tags longer than state, as it keeps a commit's segment
-    /// rows: GolemDB answers for every commit in its history, but Arkiv reads
-    /// its state at the head only. A host that reads state at the commit checks
+    /// rows. A host that reads state at the commit checks
     /// [`retention`](Self::retention) first.
     fn commit_by_tag(&self, tag: [u8; 32]) -> Result<Option<CommitId>, StoreError>;
 

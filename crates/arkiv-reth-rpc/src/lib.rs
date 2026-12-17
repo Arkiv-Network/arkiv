@@ -45,6 +45,10 @@ const NOT_RETAINED: &str = "state for this block is not retained";
 /// Why the tip cannot be read: its state will not reach the store.
 const NOT_COMMITTED: &str = "state for this block is not committed";
 
+/// Why a past block the store keeps cannot be queried: GolemDB reads an entity
+/// at a past block, but runs queries and counts at its head only.
+const HEAD_ONLY: &str = "queries and counts run at the chain head only";
+
 /// How many `arkiv_*` reads run at once unless the node is told otherwise.
 /// Each read holds one GolemDB read slot at a time. The node shares a fixed
 /// number of slots, block import included, and with none left every read waits.
@@ -239,8 +243,7 @@ where
         .block_hash(number)
         .map_err(|e| internal_error(format!("block_hash({number}): {e:?}")))?
         .ok_or_else(|| block_unavailable(number, tip, "no header for this block"))?;
-    // A store may still find a block's commit after dropping its state:
-    // GolemDB keeps only the head's.
+    // A store may still find a block's commit after dropping its state.
     let commit = store
         .commit_by_tag(hash.0)
         .map_err(|e| internal_error(format!("resolve commit for block {number}: {e:?}")))?
@@ -273,12 +276,16 @@ fn store_failure(context: &'static str) -> impl FnOnce(ReadError) -> ReadFailure
 
 /// Run `read` at the block and commit `resolve` finds.
 ///
-/// A store that keeps only the head's state, as GolemDB does, drops a commit
-/// when the next one lands, which can happen between finding the commit and
-/// reading it. The read then runs once more on a fresh `resolve`: a read at the
-/// tip moves to the new tip, and a past block is refused as not retained.
+/// The commit can go stale between finding it and reading it: GolemDB runs a
+/// query or count at its head only, so a block landing in between stales it,
+/// and any read once the store's retention passes it. The read then runs once
+/// more on a fresh `resolve`: a read at the tip moves to the new tip. A past
+/// block that fails again is refused, as not retained if it is older than
+/// `oldest`, the store's oldest commit, and otherwise as a read the store
+/// answers at its head only.
 fn read_at<T>(
     resolve: impl Fn() -> Result<(BlockNumber, CommitId), ErrorObjectOwned>,
+    oldest: impl Fn() -> CommitId,
     read: impl Fn(BlockNumber, CommitId) -> Result<T, ReadFailure>,
 ) -> Result<T, ErrorObjectOwned> {
     let (number, commit) = resolve()?;
@@ -289,7 +296,10 @@ fn read_at<T>(
     }
     let (number, commit) = resolve()?;
     read(number, commit).map_err(|error| match error {
-        ReadFailure::StateDropped => block_unavailable(number, number, NOT_RETAINED),
+        ReadFailure::StateDropped if commit < oldest() => {
+            block_unavailable(number, number, NOT_RETAINED)
+        }
+        ReadFailure::StateDropped => block_unavailable(number, number, HEAD_ONLY),
         ReadFailure::Other(error) => error,
     })
 }
@@ -335,6 +345,7 @@ where
 {
     read_at(
         || resolve_at(provider, store, seals, block),
+        || store.retention().0,
         |block_number, at| {
             let entity =
                 store_reads::entity(&**store, at, key.0).map_err(store_failure("get entity"))?;
@@ -358,6 +369,7 @@ where
 {
     read_at(
         || resolve_at(provider, store, seals, block),
+        || store.retention().0,
         |_, at| {
             Ok(store_reads::entity(&**store, at, key.0)
                 .map_err(store_failure("get entity"))?
@@ -402,6 +414,7 @@ where
     };
     read_at(
         || resolve_at(provider, store, seals, at_block),
+        || store.retention().0,
         |block_number, at| {
             let binding = cursor::binding(q, block_number, &projection.fingerprint());
             let offset = match options.cursor.as_deref() {
@@ -481,6 +494,7 @@ where
     };
     read_at(
         || resolve_at(provider, store, seals, request.block),
+        || store.retention().0,
         |block_number, at| {
             store_reads::count(&**store, at, &live_at(query.clone(), block_number))
                 .map_err(store_failure("count"))
@@ -540,28 +554,56 @@ mod tests {
     /// A read that lost its commit to the next block runs again at that block.
     #[test]
     fn a_lost_commit_is_read_again_at_the_new_tip() {
-        let read = read_at(tip_from(5), |number, commit| match commit {
-            CommitId(5) => Err(ReadFailure::StateDropped),
-            _ => Ok((number, commit)),
-        });
+        let read = read_at(
+            tip_from(5),
+            || CommitId(0),
+            |number, commit| match commit {
+                CommitId(5) => Err(ReadFailure::StateDropped),
+                _ => Ok((number, commit)),
+            },
+        );
         assert_eq!(read.unwrap(), (6, CommitId(6)));
     }
 
     /// A commit lost on both tries is refused as not retained, not as internal.
     #[test]
     fn a_commit_lost_twice_is_not_retained() {
-        let read = read_at(tip_from(5), |_, _| Err::<(), _>(ReadFailure::StateDropped));
-        assert_eq!(read.unwrap_err().code(), rpc_error_codes::BLOCK_UNAVAILABLE);
+        let read = read_at(
+            tip_from(5),
+            || CommitId(7),
+            |_, _| Err::<(), _>(ReadFailure::StateDropped),
+        );
+        let error = read.unwrap_err();
+        assert_eq!(error.code(), rpc_error_codes::BLOCK_UNAVAILABLE);
+        assert!(error.message().contains(NOT_RETAINED), "{error:?}");
+    }
+
+    /// A commit the store still keeps that fails on both tries is one the
+    /// store reads at its head only, as GolemDB runs queries.
+    #[test]
+    fn a_retained_commit_lost_twice_is_read_at_the_head_only() {
+        let read = read_at(
+            tip_from(5),
+            || CommitId(0),
+            |_, _| Err::<(), _>(ReadFailure::StateDropped),
+        );
+        let error = read.unwrap_err();
+        assert_eq!(error.code(), rpc_error_codes::BLOCK_UNAVAILABLE);
+        assert!(error.message().contains(HEAD_ONLY), "{error:?}");
     }
 
     /// Any other failure reaches the caller as it is, without a second try.
     #[test]
     fn other_failures_are_not_retried() {
         let tries = Cell::new(0);
-        let read = read_at(tip_from(5), |_, _| {
-            tries.set(tries.get() + 1);
-            Err::<(), _>(ReadFailure::Other(internal_error("broken".into())))
-        });
+        let read = read_at(
+            tip_from(5),
+            || CommitId(0),
+            |_, _| {
+                tries.set(tries.get() + 1);
+                Err::<(), _>(ReadFailure::Other(internal_error("broken".into())))
+            },
+        );
         assert_eq!(read.unwrap_err().code(), INTERNAL_ERROR_CODE);
         assert_eq!(tries.get(), 1);
     }
