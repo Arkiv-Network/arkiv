@@ -1523,6 +1523,14 @@ mod tests {
                 is_bool("b", true)
             ])
         );
+        // And tighter than OR.
+        assert_eq!(
+            parse("NOT a = true OR b = true").unwrap(),
+            Query::Or(vec![
+                Query::Not(Box::new(is_bool("a", true))),
+                is_bool("b", true)
+            ])
+        );
         // Parentheses override.
         assert_eq!(
             parse("(a = true OR b = true) AND c = true").unwrap(),
@@ -1620,6 +1628,25 @@ mod tests {
             Query::Not(inner) if matches!(*inner, Query::Not(_))
         ));
         assert!(matches!(parse("((a = true))").unwrap(), Query::Eq { .. }));
+        // A group needs no space after NOT.
+        assert_eq!(
+            parse("NOT(a = true)").unwrap(),
+            Query::Not(Box::new(is_bool("a", true)))
+        );
+    }
+
+    /// A NOT needs something to negate, however it ends up with nothing.
+    #[test]
+    fn a_not_with_nothing_to_negate_is_a_syntax_error() {
+        for query in ["NOT", "NOT NOT", "a = true AND NOT", "NOT a = true OR NOT"] {
+            let err = parse(query).unwrap_err();
+            assert_eq!(err.kind, ParseErrorKind::MalformedInputError, "{query}");
+            assert!(
+                err.message.contains("expected a predicate"),
+                "{query}: {err}"
+            );
+            assert_eq!(err.failure_position, Some(query.len()), "{query}");
+        }
     }
 
     #[test]
@@ -1629,6 +1656,14 @@ mod tests {
         assert!(parse("* AND a = true").is_err());
         // `$all` was an internal name, not part of the language.
         assert!(parse("$all").is_err());
+        // `*` is no predicate: it is neither negated nor grouped.
+        for query in ["NOT *", "NOT (*)", "(*)"] {
+            assert_eq!(
+                kind_of(query),
+                ParseErrorKind::MalformedInputError,
+                "{query}"
+            );
+        }
     }
 
     // ── lexical surface ─────────────────────────────────────────────────
@@ -1667,6 +1702,16 @@ mod tests {
         assert_eq!(
             parse("\"between\" = true").unwrap(),
             is_bool("between", true)
+        );
+        // After NOT, the keyword meant as a name is the one the operator
+        // follows, and the error names it rather than NOT.
+        let err = parse("NOT between = true").unwrap_err();
+        assert_eq!(err.kind, ParseErrorKind::MalformedInputError);
+        assert!(err.message.starts_with("between is a keyword"), "{err}");
+        assert_eq!(err.failure_position, Some(4));
+        assert_eq!(
+            parse("NOT \"between\" = true").unwrap(),
+            Query::Not(Box::new(is_bool("between", true)))
         );
         assert_eq!(parse("str = true").unwrap(), is_bool("str", true));
         // Any other word is a name, `set` included.
@@ -1736,6 +1781,24 @@ mod tests {
         let nots = format!("{}a = true", "NOT ".repeat(depth));
         assert_eq!(
             parse(&nots).unwrap_err().kind,
+            ParseErrorKind::QueryLimitError
+        );
+
+        // The bound itself is allowed, and NOTs and parentheses share it.
+        let max = limits::MAX_NESTING_DEPTH;
+        assert!(parse(&format!("{}a = true", "NOT ".repeat(max))).is_ok());
+        let groups = max / 2;
+        let mixed = |nots: usize| {
+            format!(
+                "{}{}a = true{}",
+                "NOT ".repeat(nots),
+                "(".repeat(groups),
+                ")".repeat(groups)
+            )
+        };
+        assert!(parse(&mixed(max - groups)).is_ok());
+        assert_eq!(
+            parse(&mixed(max - groups + 1)).unwrap_err().kind,
             ParseErrorKind::QueryLimitError
         );
     }

@@ -1217,25 +1217,138 @@ async fn query_words_as_attribute_names_over_a_live_node() {
     assert!(attr_value(&patched, "not").is_null(), "unset: {patched}");
 }
 
-/// `NOT` is the only negation, and it is the full complement.
+/// `NOT` is the only negation, and it is the full complement over the live
+/// entities: it also matches those without the attribute, with another type
+/// there or with it unindexed, and it follows them as they are patched and
+/// deleted. A page, a selected count and `arkiv_getEntityCount` agree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn not_queries_over_a_live_node() {
     let (_node, client, caller) = spawn_dev(DEV_KEY_0).await;
-    let k = create_ranked_entities(&client, caller).await;
+    let entity_key = |nonce| {
+        B256::from(derive_entity_address(
+            DEV_CHAIN_ID,
+            &caller.into_array(),
+            EntityCreationNonce::new(nonce),
+            0,
+        ))
+    };
+    // 0 to 4: ranks 10 to 50, on red, red, blue, blue and green.
+    create_ranked_entities(&client, caller).await;
+    // 5 is on red with no rank; 6 has a `str` rank and 7 an unindexed `u256`
+    // one, and neither has a team.
+    let payload = Bytes::from_static(b"x");
+    client
+        .execute(vec![
+            create_op(1000, payload.clone(), vec![str_attr("team", "red", true)]),
+            create_op(1000, payload.clone(), vec![str_attr("rank", "30", true)]),
+            create_op(
+                1000,
+                payload,
+                vec![
+                    Attribute::from_value(
+                        Ident32::encode("rank").unwrap(),
+                        &AttributeValue::u256_from_u64(30),
+                        false,
+                    )
+                    .unwrap(),
+                ],
+            ),
+        ])
+        .await;
+    let k: Vec<String> = (0..8).map(|n| format!("{:#x}", entity_key(n))).collect();
     let expect =
         |idxs: &[usize]| -> BTreeSet<String> { idxs.iter().map(|i| k[*i].clone()).collect() };
-
-    for (query, matches) in [
-        ("NOT (rank = u256(10) OR rank = u256(50))", &[1, 2, 3][..]),
-        ("NOT team STARTSWITH str('re')", &[2, 3, 4]),
-        ("NOT (rank = u256(30))", &[0, 1, 3, 4]),
-    ] {
+    let matches = async |query: &str, idxs: &[usize]| {
         assert_eq!(
             result_keys(&client.query(query, 100, None).await),
-            expect(matches),
+            expect(idxs),
             "{query}"
         );
-    }
+        let count = u64::try_from(idxs.len()).unwrap();
+        let counted = client
+            .query_raw(query, serde_json::json!({ "select": { "count": true } }))
+            .await
+            .expect("a selected count");
+        assert_eq!(hex_quantity(&counted["count"]), count, "{query}");
+        assert_eq!(
+            client.entity_count(Some(query), None).await,
+            count,
+            "{query}"
+        );
+    };
+
+    matches("NOT (rank = u256(30))", &[0, 1, 3, 4, 5, 6, 7]).await;
+    matches(
+        "NOT (rank = u256(10) OR rank = u256(50))",
+        &[1, 2, 3, 5, 6, 7],
+    )
+    .await;
+    matches("NOT team STARTSWITH str('re')", &[2, 3, 4, 6, 7]).await;
+    // `exists` sees indexed attributes only, so 7 is in its complement.
+    matches("NOT exists(rank)", &[5, 7]).await;
+
+    // 2 leaves rank 30, 0 loses its rank, and 1 is deleted.
+    client
+        .execute(vec![
+            Operation::patch(entity_key(2), attrs(35, "blue")),
+            Operation::patch(
+                entity_key(0),
+                vec![Attribute::tombstone(Ident32::encode("rank").unwrap())],
+            ),
+            Operation::delete(entity_key(1)),
+        ])
+        .await;
+    matches("NOT (rank = u256(30))", &[0, 2, 3, 4, 5, 6, 7]).await;
+    matches("NOT exists(rank)", &[0, 5, 7]).await;
+}
+
+/// A `NOT` query sorts and pages like any other. Its complement holds an
+/// entity without the sort attribute, which sorts below every value: first
+/// ascending, last descending. A cursor carries it on, with its count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn not_queries_sort_and_page_over_a_live_node() {
+    // A later page is read at the first page's block, and GolemDB queries at
+    // its head only. So blocks come only with a transaction here.
+    let (_node, client, caller) = spawn_dev_mining_on_demand(DEV_KEY_0).await;
+    let mut k = create_ranked_entities(&client, caller).await;
+    // 5 is on red, with no rank.
+    client
+        .execute(vec![create_op(
+            1000,
+            Bytes::from_static(b"x"),
+            vec![str_attr("team", "red", true)],
+        )])
+        .await;
+    k.push(format!(
+        "{:#x}",
+        B256::from(derive_entity_address(
+            DEV_CHAIN_ID,
+            &caller.into_array(),
+            EntityCreationNonce::new(5),
+            0,
+        ))
+    ));
+    let keys = |idxs: &[usize]| -> Vec<String> { idxs.iter().map(|i| k[*i].clone()).collect() };
+
+    // Not blue: 0 (rank 10), 1 (20), 4 (50) and 5 (none).
+    let descending = "NOT (team = str('blue')) ORDER BY rank:u256 DESC";
+    let three = serde_json::json!({ "select": { "key": true, "count": true }, "limit": 3 });
+    let first = client
+        .query_raw(descending, three.clone())
+        .await
+        .expect("the first page");
+    assert_eq!(ordered_keys(&first), keys(&[4, 1, 0]));
+    assert_eq!(first["count"], "0x4");
+    let rest = next_page(&client, descending, three, &first).await;
+    assert_eq!(ordered_keys(&rest), keys(&[5]));
+    assert_eq!(rest["count"], "0x4", "the match set, not the page");
+    assert!(rest.get("cursor").is_none());
+
+    let ascending = "NOT (team = str('blue')) ORDER BY rank:u256";
+    assert_eq!(
+        ordered_keys(&client.query(ascending, 100, None).await),
+        keys(&[5, 0, 1, 4])
+    );
 }
 
 /// A cursor carries a query on from the page it came with: through `$all`, a
