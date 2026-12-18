@@ -1,13 +1,12 @@
 //! The store contract, as executable assertions.
 //!
-//! Every [`Store`] implementation — the in-memory reference, a mock over some
-//! other engine, the real store — must pass [`run_part_one`] and
+//! Every [`Store`] implementation must pass [`run_part_one`] and
 //! [`run_part_two`] unchanged. That is the whole point of the seam: if two
 //! implementations both pass, a host cannot tell them apart, and swapping one
 //! for the other cannot move consensus.
 //!
 //! The suite is in two parts only while GolemDB catches up. Part two asserts
-//! what GolemDB does not implement yet, so GolemDB runs part one alone. As
+//! what GolemDB does not implement yet, so GolemDB runs it only when asked. As
 //! GolemDB implements a feature, its assertions move to part one, until part
 //! two is empty and goes.
 //!
@@ -26,10 +25,6 @@
 //!     arkiv_interfaces::store::conformance::run_part_two(&MyStore::new);
 //! }
 //! ```
-//!
-//! [`MemStore`](super::reference::MemStore) is the oracle this suite is proved
-//! against, so a green run there means a failure elsewhere is the
-//! implementation's and not the assertion's.
 //!
 //! Each assertion takes a **constructor** rather than a store, so every one
 //! starts from genesis and none can be polluted by an earlier failure.
@@ -116,9 +111,8 @@ pub fn run_part_one<S: StoreExt>(store_generator: &dyn Fn() -> S) {
 /// Run the assertions on features **not yet implemented on GolemDB**, against
 /// stores built by `new_store`.
 ///
-/// GolemDB does not run these; every other store does. When GolemDB
-/// implements one of the features below, its assertions move to
-/// [`run_part_one`].
+/// GolemDB does not pass these yet. When GolemDB implements one of the
+/// features below, its assertions move to [`run_part_one`].
 ///
 /// Panics on the first violation, naming the rule that broke.
 pub fn run_part_two<S: StoreExt>(store_generator: &dyn Fn() -> S) {
@@ -1911,8 +1905,7 @@ fn query_sorts_ascending_and_descending<S: Store>(store_generator: &dyn Fn() -> 
 /// value to sort by: it sorts below every value, first ascending and last
 /// descending. Ties, the records without a value among them, keep the store's
 /// own order in either direction. The records are written in key order, so
-/// that order is the same in every store: key order in the reference store,
-/// creation order in GolemDB.
+/// that order is GolemDB's creation order too.
 fn query_sort_puts_records_without_a_value_below_every_value<S: Store>(
     store_generator: &dyn Fn() -> S,
 ) {

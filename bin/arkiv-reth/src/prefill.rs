@@ -64,7 +64,7 @@ impl PrefillCommand {
         let spec = ArkivChainSpecParser::parse(&text)
             .wrap_err_with(|| format!("parse the genesis file {chain}"))?;
         let archives = open_set(&self.archives)?;
-        let store = crate::open_store(&spec, Some(self.store.clone()), None)?;
+        let store = crate::open_store(&spec, Some(self.store.clone()))?;
         let count = match archives.len() {
             1 => "1 archive".to_owned(),
             n => format!("{n} archives"),
@@ -329,8 +329,7 @@ mod tests {
             .prefilled_block_zero_state_root()
             .expect("the field was written");
         assert_eq!(node.genesis_header().state_root, root);
-        let store =
-            crate::open_store(&node, Some(setup.path("golemdb").into_os_string()), None).unwrap();
+        let store = crate::open_store(&node, Some(setup.path("golemdb").into_os_string())).unwrap();
         let block_zero = node.genesis_hash().0;
         assert_eq!(
             prepare_genesis(&store, block_zero, Some(node.prefill_genesis_hash().0), []).unwrap(),

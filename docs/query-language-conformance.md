@@ -21,7 +21,7 @@ changing the code and changing the spec).
 
 | ID | Item | Layer | Priority | Status |
 |---|---|---|---|---|
-| [Q1](#q1--not-fails-on-golemdb) | `NOT` fails on GolemDB with an internal error | GolemDB adapter, RPC | P1 | open |
+| [Q1](#q1--not-fails-on-golemdb) | `NOT` fails on GolemDB with an internal error | GolemDB adapter, RPC | P1 | done |
 | [Q2](#q2--golemdb-treats-key-and-bytes32-as-one-type) | GolemDB treats `key` and `bytes32` as one type | GolemDB adapter | P1 | open |
 | [Q3](#q3--range-operators-only-on-numeric-types) | Range operators only on numeric types | parser, store | P1 | done |
 | [Q4](#q4---is-rejected) | `!=` is rejected | parser, AST | P2 | open |
@@ -33,45 +33,40 @@ changing the code and changing the spec).
 | [S1–S6](#spec-text-issues) | Problems in the spec text itself | spec | P2 | open |
 | [D1–D2](#out-of-date-crate-docs) | Out-of-date crate docs | docs | P3 | in progress |
 
-Suggested order: Q1 and Q2 first, since they affect every deployment. Q3 and
+Suggested order: Q2 first, since it affects every deployment. Q1, Q3 and
 Q5 are done, and Q3 unblocks Q4.
 
 ---
 
 ## Q1 — `NOT` fails on GolemDB
 
-**Status:** open · **Priority:** P1
+**Status:** done · **Priority:** P1
 
 **Spec:** `NOT (…)` is the full complement, evaluated against the
 active-entity set.
 
-**Code:** the parser builds `Query::Not` and the in-memory store evaluates it
-correctly. The GolemDB adapter has no `NOT` and returns
-`StoreError::NotImplemented`. The RPC reports any store error other than a
-dropped state as a generic `-32603` internal error, not as one of the
-query error codes.
-
-GolemDB is the store in every real deployment: the dev image, Docker Compose
-and Kurtosis all set `ARKIV_STORE_PATH`. The node tests run on GolemDB too;
-the e2e `NOT` test passes only because it asks for the in-memory store
-(`ARKIV_EXPERIMENTAL_STORE=memory`).
+**Code:** the parser builds `Query::Not`. GolemDB answers `NOT` natively
+(GolemDB #186): the adapter maps `Filter::Not` to `golemdb::Filter::Not`, the
+full complement over live records. It used to return
+`StoreError::NotImplemented`, which the RPC reported as a generic `-32603`.
 
 **Where:**
-- [`node`, crates/arkiv-golemdb/src/convert/query.rs:125](../crates/arkiv-golemdb/src/convert/query.rs#L125)
-- [`store_failure`, crates/arkiv-reth-rpc/src/lib.rs:200-205](../crates/arkiv-reth-rpc/src/lib.rs#L200-L205)
-- e2e `NOT` test on the in-memory store: `not_queries_over_a_live_node` in
+- [`node`, crates/arkiv-golemdb/src/convert/query.rs:121](../crates/arkiv-golemdb/src/convert/query.rs#L121)
+- e2e `NOT` test: `not_queries_over_a_live_node` in
   [bin/arkiv-reth/tests/e2e.rs](../bin/arkiv-reth/tests/e2e.rs)
+- GolemDB `NOT` test, with entities that lack the attribute, hold another
+  type or hold it unindexed: `not_matches_every_entity_the_predicate_does_not` in
+  [crates/arkiv-golemdb/tests/query.rs](../crates/arkiv-golemdb/tests/query.rs)
 
 **Tasks:**
-- [ ] Decide how GolemDB answers `NOT`: native support in GolemDB, or
-      complementing against the live-entity set in the adapter.
-- [ ] Implement it.
-- [ ] Until it is supported, return a typed query error instead of `-32603`.
-- [x] Run the query e2e tests on GolemDB. `NOT` is still tested in memory,
-      until GolemDB answers it.
+- [x] Decide how GolemDB answers `NOT`: native support in GolemDB.
+- [x] Implement it.
+- [x] ~~Until it is supported, return a typed query error instead of `-32603`.~~
+      Not needed: GolemDB supports it.
+- [x] Run the query e2e tests on GolemDB, the `NOT` test included.
 
 **Done when:** `NOT (rank = u256(30))` on a GolemDB-backed node returns the
-same entities as on the in-memory store.
+full complement, and both `NOT` tests pass.
 
 ---
 
@@ -90,23 +85,27 @@ so the adapter cannot tell them apart:
 - `typeof(x) = bytes32` also finds `key`-typed attributes, and for now
   `typeof(x) = key` is mapped to the same `bytes32` presence test, so it also
   finds `bytes32`-typed attributes.
+- A `key`-typed attribute reads back as `bytes32`.
 
 **Where:**
-- [`leaf`, crates/arkiv-golemdb/src/convert/query.rs:137-157](../crates/arkiv-golemdb/src/convert/query.rs#L137-L157)
-- Adapter test asserting both `typeof`s find both types: `typeof_key_and_typeof_bytes32_both_find_both` in
-  [crates/arkiv-golemdb/tests/query.rs](../crates/arkiv-golemdb/tests/query.rs)
+- [`leaf`, crates/arkiv-golemdb/src/convert/query.rs:138](../crates/arkiv-golemdb/src/convert/query.rs#L138)
+- GolemDB tests, ignored: `a_key_and_a_bytes32_are_different_types` in
+  [crates/arkiv-golemdb/tests/query.rs](../crates/arkiv-golemdb/tests/query.rs), and
+  `a_key_cell_reads_back_as_key` in
+  [crates/arkiv-golemdb/src/tests.rs](../crates/arkiv-golemdb/src/tests.rs)
 
 **Tasks:**
 - [ ] Give `key` its own type in GolemDB, or carry the Arkiv type alongside
       the value so the adapter can filter on it.
 - [x] Make `typeof(x) = key` answerable. For now it is the `bytes32` presence
       test, so it is answered but also matches `bytes32`-typed attributes.
-- [ ] Add a GolemDB test: an entity with a `bytes32` attribute and one with a
+- [x] Add a GolemDB test: an entity with a `bytes32` attribute and one with a
       `key` attribute holding the same bytes; each typed query finds only its
-      own.
+      own. It is ignored until GolemDB tells the two apart.
 
 **Done when:** `key` and `bytes32` predicates never match each other's
-attributes on GolemDB, and `typeof(x) = key` works.
+attributes on GolemDB, `typeof(x) = key` works, a `key` attribute reads back
+as `key`, and both tests pass.
 
 ---
 
@@ -136,8 +135,7 @@ as one byte, `0x00` or `0x01`. No adapter change was needed.
 
 **Resolution:**
 - Store: every indexed type is now `IndexClass::EqRange`, and `str` is
-  `IndexClass::EqRangePrefix` (range and prefix). The in-memory, Valkey and
-  GolemDB stores all apply these rules
+  `IndexClass::EqRangePrefix` (range and prefix). GolemDB applies these rules
   ([`TypeId::index_class`, crates/arkiv-interfaces/src/store.rs:258-268](../crates/arkiv-interfaces/src/store.rs#L258-L268),
   [`IndexClass`, crates/arkiv-interfaces/src/store.rs:270-293](../crates/arkiv-interfaces/src/store.rs#L270-L293)).
 - Parser: `check_operator` is removed; every literal the language can write
@@ -148,8 +146,7 @@ as one byte, `0x00` or `0x01`. No adapter change was needed.
   name; that is part of Q2.
 
 **Tests:**
-- Store conformance suite, part one, run on the in-memory store, Valkey and
-  GolemDB:
+- Store conformance suite, part one, run on GolemDB:
   `query_range_follows_each_types_order` and
   `query_prefix_on_a_type_without_one_is_invalid` in
   [crates/arkiv-interfaces/src/store/conformance.rs](../crates/arkiv-interfaces/src/store/conformance.rs).
@@ -172,11 +169,11 @@ as one byte, `0x00` or `0x01`. No adapter change was needed.
       (`str` keeps prefix too).
 - [x] GolemDB adapter: confirm GolemDB accepts range bounds for these types.
 - [x] Parser: accept every type the spec lists.
-- [x] Tests: in-memory, Valkey and GolemDB range queries on each type.
+- [x] Tests: GolemDB range queries on each type.
 - [x] Update the tests that asserted the old behavior.
 
 **Done when:** every row of the operator × type matrix behaves as specified
-on both stores.
+on GolemDB.
 
 ---
 
@@ -198,8 +195,8 @@ it.
 - `cut_operators_name_their_replacement` in [crates/arkiv-query/src/parse/mod.rs](../crates/arkiv-query/src/parse/mod.rs)
 
 **Suggested approach:** with Q3 done, `a != v` can be lowered to
-`a < v OR a > v`. That is exactly the spec's typed value-negation and needs
-no `NOT`, so GolemDB can run it.
+`a < v OR a > v`. That is exactly the spec's typed value-negation, which
+`NOT (a = v)`, the full complement, is not.
 
 **Tasks:**
 - [ ] Decide between an AST variant and desugaring in the parser.
@@ -209,7 +206,7 @@ no `NOT`, so GolemDB can run it.
 - [ ] Update the tests listed above.
 
 **Done when:** `a != i32(3)` parses and matches exactly the entities with an
-indexed `i32` `a` other than 3, on both stores.
+indexed `i32` `a` other than 3, on GolemDB.
 
 ---
 
@@ -245,8 +242,7 @@ operator`, and `between = true` was accepted as an attribute name.
   represented
   ([`ValueRange`, crates/arkiv-interfaces/src/query.rs:110](../crates/arkiv-interfaces/src/query.rs#L110)).
 - Store: one `Test::Between { type_id, low, high }`, both bounds included,
-  rather than a pair of comparisons. The in-memory and Valkey stores evaluate
-  it with the shared matcher; a type without a range is `InvalidQuery`
+  rather than a pair of comparisons. A type without a range is `InvalidQuery`
   ([`Test`, crates/arkiv-interfaces/src/store.rs:478](../crates/arkiv-interfaces/src/store.rs#L478)).
 - GolemDB: one `Filter::Range` leaf with both sides `Included`. GolemDB takes
   inverted bounds as matching nothing, which is the spec's `lo > hi` rule. A
@@ -266,8 +262,7 @@ operator`, and `between = true` was accepted as an attribute name.
   `between_includes_both_ends_and_orders_negatives` and
   `bounds_of_two_types_cannot_be_built` in
   [crates/arkiv-interfaces/src/query/filter.rs](../crates/arkiv-interfaces/src/query/filter.rs).
-- Store conformance suite (in-memory and Valkey):
-  `query_between_includes_both_bounds`.
+- Store conformance suite: `query_between_includes_both_bounds`.
 - GolemDB adapter: `a_between_is_one_range_with_both_sides_included`, plus a
   `Between` case in the sort and invalid-query tests.
 - GolemDB on disk, through the parser, queries and counts:
@@ -283,7 +278,7 @@ operator`, and `between = true` was accepted as an attribute name.
 - [x] Type check: same tag on both bounds, else `-32002`.
 - [x] AST variant (`Query::Between`), lowered to one store test and one
       GolemDB range.
-- [x] `lo > hi` matches nothing on both stores, rather than erroring.
+- [x] `lo > hi` matches nothing on GolemDB, rather than erroring.
 - [x] Reject `between` as an attribute name.
 - [x] Use `BETWEEN` in `the_specs_example_query_parses`.
 
@@ -403,7 +398,7 @@ name.
   bare.
 - Executor: `the_query_languages_words_are_ordinary_attribute_names` decodes
   them in creates, patches and tombstones.
-- Store conformance suite (in-memory and GolemDB):
+- Store conformance suite:
   `cells_named_like_query_words_are_ordinary_cells` writes, reads, projects,
   matches and sorts them as cells.
 - GolemDB on disk, through the parser:
@@ -470,7 +465,7 @@ takes 40 hex digits, and `key` and `bytes32` take 64.
 | `$owner > addr(0x…)` | OK | OK (was `-32002`) | tests | Q3 ✓ |
 | `$key >= key(0x…)` | OK | OK (was `-32002`) | tests | Q3 ✓ |
 | `h < bytes32(0x…)` | OK | OK (was `-32002`) | tests | Q3 ✓ |
-| `NOT (rank = u256(30))`, GolemDB node | complement | `-32603` | code | Q1 |
+| `NOT (rank = u256(30))`, GolemDB node | complement | complement (was `-32603`) | tests | Q1 ✓ |
 | `parent = key(X)` against a `bytes32` `parent` = X, GolemDB node | no match | match | code | Q2 |
 | `typeof(x) = key`, GolemDB node | `key`-typed `x` only | also finds `bytes32`-typed `x` (was `-32603`) | code | Q2 |
 | `$owner = '0x…'` | error (must be tagged) | OK | parser | Q6 |
@@ -493,14 +488,15 @@ Behavior that matches §4; keep it that way while fixing the items above.
   escapes up to 128 bytes, no `bool(…)` wrapper.
 - `STARTSWITH` only on `str`, as a raw byte prefix; on any other type it is
   an error.
-- `< <= > >=` on every type except `bytes`, in the spec's order, on the
-  in-memory, Valkey and GolemDB stores (Q3).
+- `< <= > >=` on every type except `bytes`, in the spec's order, on GolemDB
+  (Q3).
 - `BETWEEN`, inclusive at both ends, with its own `AND`, one type for both
   bounds, and nothing matched when `lo > hi`; one GolemDB range (Q5).
 - `exists` and `typeof` see only indexed user attributes and refuse `$` names.
 - Names: `[A-Za-z][A-Za-z0-9_.\-]*`, at most 32 bytes, case-sensitive; `$`
   and `#` rejected; no word reserved, a keyword-named attribute written
   quoted (Q9).
-- Exact-type, indexed-only matching (in-memory store; see Q2 for GolemDB).
+- Exact-type, indexed-only matching, except `key` and `bytes32`, which GolemDB
+  treats as one type (Q2).
 - `$createdAt`, `$updatedAt` and `$creationFlags` are refused with a clear
   message.

@@ -9,9 +9,6 @@
 //!
 //! The datadir is only reth's half. Arkiv's own state lives in the store, which
 //! is GolemDB, in a directory inside the datadir, as in production.
-//! `ARKIV_EXPERIMENTAL_STORE=memory`, on the test process or a node, swaps in
-//! the in-process store instead, except for a node that asks for
-//! [`NodeBuilder::golemdb_store`].
 
 use std::fs::File;
 use std::net::TcpListener;
@@ -54,8 +51,6 @@ pub struct NodeBuilder {
     chain: Option<PathBuf>,
     extra_args: Vec<String>,
     env: Vec<(String, String)>,
-    /// Whether the node stays on GolemDB when the test process names another store.
-    golemdb: bool,
     /// A GolemDB directory to run on instead of a fresh one in the datadir.
     golemdb_path: Option<PathBuf>,
 }
@@ -72,7 +67,6 @@ impl NodeBuilder {
             chain: None,
             extra_args: Vec::new(),
             env: Vec::new(),
-            golemdb: false,
             golemdb_path: None,
         }
     }
@@ -119,49 +113,21 @@ impl NodeBuilder {
 
     /// Set one environment variable on the node process, for both the first
     /// launch and every [`restart`](Node::restart).
-    ///
-    /// This is how a test chooses the node's backing store:
-    /// `ARKIV_EXPERIMENTAL_STORE` and `ARKIV_STORE_NAMESPACE` are read by the
-    /// binary at startup, and
-    /// setting them per node rather than on the test process keeps nodes
-    /// running side by side out of each other's state.
     pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.push((key.into(), value.into()));
         self
     }
 
-    /// Keep the node on GolemDB even when the test process names another store:
-    /// for a test that needs GolemDB itself, such as state surviving a restart.
-    pub fn golemdb_store(mut self) -> Self {
-        self.golemdb = true;
-        self
-    }
-
     /// Run on the GolemDB directory at `path`, which outlives the node,
     /// instead of a fresh one in its datadir: for a store prepared before the
-    /// node starts, such as a prefilled one. Implies [`golemdb_store`].
-    ///
-    /// [`golemdb_store`]: Self::golemdb_store
+    /// node starts, such as a prefilled one.
     pub fn golemdb_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.golemdb_path = Some(path.into());
-        self.golemdb_store()
-    }
-
-    /// Run the node on the in-process store instead of GolemDB.
-    pub fn memory_store(self) -> Self {
-        self.env("ARKIV_EXPERIMENTAL_STORE", "memory")
+        self
     }
 
     /// Launch the node.
     pub fn spawn(self) -> Node {
-        assert!(
-            !(self.golemdb
-                && self
-                    .env
-                    .iter()
-                    .any(|(key, _)| key == "ARKIV_EXPERIMENTAL_STORE")),
-            "golemdb_store() and an ARKIV_EXPERIMENTAL_STORE: a node has one store",
-        );
         Node::start(self)
     }
 }
@@ -256,24 +222,14 @@ impl Node {
             "16MB",
         ]);
         cmd.args(&self.config.extra_args);
-        // GolemDB in the datadir, unless the test process or this node names
-        // another store. A GolemDB path the test process carries is not passed on.
-        let experimental = std::env::var_os("ARKIV_EXPERIMENTAL_STORE").is_some()
-            || self
-                .config
-                .env
-                .iter()
-                .any(|(key, _)| key == "ARKIV_EXPERIMENTAL_STORE");
-        cmd.env_remove("ARKIV_STORE_PATH");
+        // GolemDB in the datadir. A GolemDB path the test process carries is
+        // not passed on.
         cmd.envs(self.config.env.iter().map(|(k, v)| (k, v)));
-        if self.config.golemdb || !experimental {
-            let store = match &self.config.golemdb_path {
-                Some(path) => path.clone(),
-                None => self.datadir.join("golemdb"),
-            };
-            cmd.env("ARKIV_STORE_PATH", store)
-                .env_remove("ARKIV_EXPERIMENTAL_STORE");
-        }
+        let store = match &self.config.golemdb_path {
+            Some(path) => path.clone(),
+            None => self.datadir.join("golemdb"),
+        };
+        cmd.env("ARKIV_STORE_PATH", store);
         // An escape hatch for diagnosing a node under test: extra flags without
         // editing the test that spawns it. Used for raising the log filter when
         // a run's behaviour, not its assertions, is the thing in question.

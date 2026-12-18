@@ -100,8 +100,7 @@ tokens(calldata) = zero_bytes + 4 × nonzero_bytes
 - `golemdb_cost` is the sum of the costs of every GolemDB call the transaction makes (2.3). That
   includes reading the sender's entity nonce at the start, from which new entity keys are derived.
 - Arkiv adds no per-operation charge of its own on GolemDB. (A provisional per-operation price list,
-  `PlaceholderCost`, exists only for the in-memory test store, which reports no costs. It is never
-  used on a GolemDB node.)
+  `PlaceholderCost`, is not used to price transactions on a node.)
 
 A plain value transfer has no GolemDB cost and buys no storage:
 

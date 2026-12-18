@@ -127,18 +127,12 @@ async fn wait_for_physical_purge(
 /// Entity state and the query index survive a shutdown and restart, and the
 /// chain goes on producing blocks afterwards.
 ///
-/// Two things this needs that the rest of the file does not:
-///
-/// * **A store that outlives the process.** The in-process store is gone
-///   with it, so after a restart there is simply nothing to find and the
-///   question the test asks is unanswerable. Hence GolemDB on disk, which is
-///   also what a real deployment runs.
-/// * **More than `DEFAULT_PERSISTENCE_THRESHOLD` blocks**, which is 50. Below
-///   it reth has written nothing to its own database, and a restart therefore
-///   never reaches the startup checks or the catch-up this is here to cover —
-///   both of the faults it guards against (the trie stages rejecting a header
-///   that carries GolemDB's root, and a tag becoming readable before the head
-///   covered it) are invisible under 50 blocks.
+/// It needs more than `DEFAULT_PERSISTENCE_THRESHOLD` blocks, which is 50,
+/// unlike the rest of the file. Below it reth has written nothing to its own
+/// database, and a restart therefore never reaches the startup checks or the
+/// catch-up this is here to cover — both of the faults it guards against (the
+/// trie stages rejecting a header that carries GolemDB's root, and a tag
+/// becoming readable before the head covered it) are invisible under 50 blocks.
 ///
 /// This is the graceful restart — SIGTERM, the one an operator performs.
 ///
@@ -150,9 +144,7 @@ async fn wait_for_physical_purge(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "slow: waits out reth's persistence threshold; run with --ignored"]
 async fn state_and_index_survive_shutdown_and_restart() {
-    let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))
-        .golemdb_store()
-        .spawn();
+    let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth")).spawn();
     let signer: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
     let caller = signer.address();
     let client = connect(&node.http_url(), signer);
@@ -242,9 +234,7 @@ async fn state_and_index_survive_shutdown_and_restart() {
 /// reasons, but GolemDB needs no server, so this one always runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn golemdb_state_and_balances_survive_shutdown_and_restart() {
-    let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))
-        .golemdb_store()
-        .spawn();
+    let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth")).spawn();
     let signer: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
     let caller = signer.address();
     let client = connect(&node.http_url(), signer);
@@ -411,9 +401,7 @@ async fn golemdb_state_and_balances_survive_shutdown_and_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pruning_schedule_survives_kill_and_restart() {
-    let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))
-        .golemdb_store()
-        .spawn();
+    let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth")).spawn();
     let signer: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
     let caller = signer.address();
     let client = connect(&node.http_url(), signer);
@@ -456,9 +444,7 @@ async fn pruning_schedule_survives_kill_and_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pruning_schedule_rebuilds_from_chain_history() {
-    let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))
-        .golemdb_store()
-        .spawn();
+    let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth")).spawn();
     let signer: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
     let caller = signer.address();
     let client = connect(&node.http_url(), signer);
@@ -511,9 +497,7 @@ async fn pruning_schedule_rebuilds_from_chain_history() {
 /// against the state from before that block.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn golemdb_back_to_back_transactions_all_land() {
-    let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))
-        .golemdb_store()
-        .spawn();
+    let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth")).spawn();
     let signer: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
     let client = connect(&node.http_url(), signer);
     node.wait_ready(&client, READY).await;

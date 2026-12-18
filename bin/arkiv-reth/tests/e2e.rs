@@ -37,7 +37,6 @@ const SHORT_LIFETIME: u64 = 8;
 const PURGE_SLACK: u64 = 32;
 
 /// Spawn an `arkiv-reth --dev` and a signing client for `key`, ready to drive.
-/// The store is GolemDB, unless the run sets `ARKIV_EXPERIMENTAL_STORE=memory`.
 async fn spawn_dev(
     key: &str,
 ) -> (
@@ -46,19 +45,6 @@ async fn spawn_dev(
     Address,
 ) {
     spawn_dev_with(NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth")), key).await
-}
-
-/// [`spawn_dev`] on the in-process store, for a test GolemDB can't pass yet.
-/// Each caller says why.
-async fn spawn_dev_in_memory(
-    key: &str,
-) -> (
-    arkiv_harness::Node,
-    ArkivClient<impl Provider + Clone>,
-    Address,
-) {
-    let builder = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth")).memory_store();
-    spawn_dev_with(builder, key).await
 }
 
 /// [`spawn_dev`] from a custom `builder`.
@@ -1260,9 +1246,7 @@ async fn cursors_page_through_the_matches_over_a_live_node() {
     // A later page is read at the first page's block, and GolemDB queries at
     // its head only. So blocks come only with a transaction here, and the
     // head stands still while a query is paged through.
-    let builder = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))
-        .golemdb_store()
-        .mine_on_transaction();
+    let builder = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth")).mine_on_transaction();
     let (_node, client, caller) = spawn_dev_with(builder, DEV_KEY_0).await;
     let k = create_ranked_entities(&client, caller).await;
     let keys = |idxs: &[usize]| -> Vec<String> { idxs.iter().map(|i| k[*i].clone()).collect() };
@@ -1470,15 +1454,13 @@ async fn write_path_ops_over_a_live_node() {
     );
 }
 
-/// Historical reads (`arkiv_getEntity` / `arkiv_query` as of a past block) and
-/// `arkiv_getBlockTiming`: an entity updated at the tip still reads its original
-/// value, and matches its original query, as of the block it was created in.
-/// A cursor carries on at its page's block after the chain has moved on, and
-/// an entity that has expired still reads as it was in the blocks before.
+/// Historical entity reads (`arkiv_getEntity` as of a past block): an entity
+/// updated at the tip still reads its original value as of the block it was
+/// created in, and an entity that has expired still reads as it was in the
+/// blocks before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn historical_reads_and_block_timing_over_a_live_node() {
-    // In memory: it queries older blocks, and GolemDB queries at its head only.
-    let (_node, client, caller) = spawn_dev_in_memory(DEV_KEY_0).await;
+async fn historical_reads_over_a_live_node() {
+    let (_node, client, caller) = spawn_dev(DEV_KEY_0).await;
 
     let entity_key = |nonce| {
         B256::from(derive_entity_address(
@@ -1489,7 +1471,6 @@ async fn historical_reads_and_block_timing_over_a_live_node() {
         ))
     };
     let key = entity_key(0);
-    let ks = format!("{key:#x}");
     // Lives `SHORT_LIFETIME` blocks, so it expires and is purged during the test.
     let brief = entity_key(1);
 
@@ -1501,12 +1482,6 @@ async fn historical_reads_and_block_timing_over_a_live_node() {
         .await;
     let created = hex_quantity(&client.get_entity(key).await["createdAt"]);
     let expires_at = hex_quantity(&client.get_entity(brief).await["expiresAt"]);
-    // The first of two pages, read before the chain moves on.
-    let one = serde_json::json!({ "limit": 1 });
-    let first_page = client
-        .query_raw("*", one.clone())
-        .await
-        .expect("the first page");
 
     client
         .execute(vec![{
@@ -1516,41 +1491,15 @@ async fn historical_reads_and_block_timing_over_a_live_node() {
         }])
         .await;
 
-    // The tip reflects the update.
+    // The tip reflects the update; the create block has the original.
     assert_eq!(
         attr_value(&client.get_entity(key).await, "payload"),
         "0x7632"
     ); // "v2"
     assert_eq!(
-        result_keys(&client.query("rank = u256(100)", 100, None).await),
-        BTreeSet::from([ks.clone()]),
-    );
-    assert!(result_keys(&client.query("rank = u256(10)", 100, None).await).is_empty());
-
-    // As of the create block, both the entity and the query see the ORIGINAL state.
-    assert_eq!(
         attr_value(&client.get_entity_at(key, created).await, "payload"),
         "0x7631"
     ); // "v1"
-    assert_eq!(
-        result_keys(&client.query_at("rank = u256(10)", created).await),
-        BTreeSet::from([ks.clone()]),
-        "historical query sees the original rank",
-    );
-    assert!(
-        result_keys(&client.query_at("rank = u256(100)", created).await).is_empty(),
-        "the updated rank did not exist yet at the create block",
-    );
-
-    // A cursor carries on at its page's block, though the chain has moved on.
-    let second_page = next_page(&client, "*", one, &first_page).await;
-    let mut paged = result_keys(&first_page);
-    paged.extend(result_keys(&second_page));
-    assert_eq!(
-        paged,
-        BTreeSet::from([ks.clone(), format!("{brief:#x}")]),
-        "the two pages hold the two entities of the first page's block"
-    );
 
     // Past its expiry block the short-lived entity is gone from the tip, and
     // history has it still: at its last live block it is live, record and all.
@@ -1569,15 +1518,103 @@ async fn historical_reads_and_block_timing_over_a_live_node() {
         client.debug_entity_exists_at(brief, expires_at - 1).await,
         "and its record"
     );
+}
 
-    // Block timing is sane.
-    let timing = client.block_timing().await;
-    assert!(timing["current_block"].as_u64().unwrap() >= created);
-    assert!(timing["current_block_time"].as_u64().unwrap() > 0);
-    assert!(
-        timing["duration"].as_u64().unwrap() <= 2,
-        "unexpected inter-block duration: {timing}",
+/// Historical queries (`arkiv_query` as of a past block): an entity updated at
+/// the tip still matches its original query as of the block it was created
+/// in, and a cursor carries on at its page's block after the chain has moved
+/// on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "GolemDB queries at its head only; a query or cursor at an older block needs it to query a past commit"]
+async fn historical_queries_over_a_live_node() {
+    let (_node, client, caller) = spawn_dev(DEV_KEY_0).await;
+
+    let entity_key = |nonce| {
+        B256::from(derive_entity_address(
+            DEV_CHAIN_ID,
+            &caller.into_array(),
+            EntityCreationNonce::new(nonce),
+            0,
+        ))
+    };
+    let key = entity_key(0);
+    let ks = format!("{key:#x}");
+    let other = entity_key(1);
+
+    client
+        .execute(vec![
+            create_op(1000, Bytes::from_static(b"v1"), attrs(10, "red")),
+            create_op(1000, Bytes::from_static(b"other"), vec![]),
+        ])
+        .await;
+    let created = hex_quantity(&client.get_entity(key).await["createdAt"]);
+    // The first of two pages, read before the chain moves on.
+    let one = serde_json::json!({ "limit": 1 });
+    let first_page = client
+        .query_raw("*", one.clone())
+        .await
+        .expect("the first page");
+
+    client
+        .execute(vec![{
+            let mut muts = attrs(100, "red");
+            muts.push(payload_attr(Bytes::from_static(b"v2")));
+            Operation::patch(key, muts)
+        }])
+        .await;
+
+    // The tip matches the updated rank only.
+    assert_eq!(
+        result_keys(&client.query("rank = u256(100)", 100, None).await),
+        BTreeSet::from([ks.clone()]),
     );
+    assert!(result_keys(&client.query("rank = u256(10)", 100, None).await).is_empty());
+
+    // As of the create block, the query sees the ORIGINAL state.
+    assert_eq!(
+        result_keys(&client.query_at("rank = u256(10)", created).await),
+        BTreeSet::from([ks.clone()]),
+        "historical query sees the original rank",
+    );
+    assert!(
+        result_keys(&client.query_at("rank = u256(100)", created).await).is_empty(),
+        "the updated rank did not exist yet at the create block",
+    );
+
+    // A cursor carries on at its page's block, though the chain has moved on.
+    let second_page = next_page(&client, "*", one, &first_page).await;
+    let mut paged = result_keys(&first_page);
+    paged.extend(result_keys(&second_page));
+    assert_eq!(
+        paged,
+        BTreeSet::from([ks, format!("{other:#x}")]),
+        "the two pages hold the two entities of the first page's block"
+    );
+}
+
+/// `arkiv_getBlockTiming` reports the tip, its time and the time between blocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn block_timing_over_a_live_node() {
+    let (_node, client, _) = spawn_dev_mining_on_demand(DEV_KEY_0).await;
+    // Two blocks, so the time between blocks is not measured from genesis.
+    mine_block(&client).await;
+    let tip = mine_block(&client).await;
+
+    let timing = client.block_timing().await;
+    assert_eq!(timing["current_block"].as_u64(), Some(tip), "{timing}");
+    let timestamp = async |number: u64| {
+        client
+            .provider()
+            .get_block_by_number(number.into())
+            .await
+            .expect("eth_getBlockByNumber")
+            .unwrap_or_else(|| panic!("block {number} exists"))
+            .header
+            .timestamp
+    };
+    let (now, before) = (timestamp(tip).await, timestamp(tip - 1).await);
+    assert_eq!(timing["current_block_time"].as_u64(), Some(now), "{timing}");
+    assert_eq!(timing["duration"].as_u64(), Some(now - before), "{timing}");
 }
 
 /// Ownership is enforced and batches are atomic: a non-owner's writes revert
@@ -2348,9 +2385,7 @@ async fn a_pooled_user_purge_does_not_stall_block_production() {
 /// built while it is pooled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn keys_that_hold_no_entity_find_none() {
-    let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))
-        .golemdb_store()
-        .spawn();
+    let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth")).spawn();
     let signer: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
     let caller = signer.address();
     let client = connect(&node.http_url(), signer);
@@ -2608,7 +2643,6 @@ async fn the_lifetime_bound_follows_the_genesis_file() {
     let genesis_path = genesis_file(&genesis);
     let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))
         .chain(&genesis_path)
-        .golemdb_store()
         .spawn();
     let signer: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
     let caller = signer.address();
@@ -2669,7 +2703,6 @@ async fn golemdb_settings_follow_the_genesis_file() {
     let genesis_path = genesis_file(&genesis);
     let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))
         .chain(&genesis_path)
-        .golemdb_store()
         .arg("--log.stdout.filter")
         .arg("arkiv-reth=info")
         .spawn();
@@ -2822,7 +2855,6 @@ async fn a_bad_arkiv_section_stops_the_node() {
         let genesis_path = genesis_file(&genesis);
         let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))
             .chain(&genesis_path)
-            .golemdb_store()
             .spawn();
         let log = refusal(&mut node).await;
         let _ = std::fs::remove_file(&genesis_path);
@@ -2839,7 +2871,6 @@ async fn a_golemdb_store_with_another_genesis_root_is_refused() {
     let example = concat!(env!("CARGO_MANIFEST_DIR"), "/../../genesis/example.json");
     let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))
         .chain(example)
-        .golemdb_store()
         .spawn();
     let client = arkiv_harness::connect_reader(&node.http_url());
     node.wait_ready(&client, READY).await;
@@ -2966,82 +2997,72 @@ async fn eip1559_sender_pays_the_effective_price_and_the_beneficiary_gets_the_ti
 /// rises by `17 × base_fee + value`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_pool_receives_the_storage_share_and_the_value() {
-    // Only GolemDB reports record sizes; the in-memory mock reports none.
-    for golemdb in [true] {
-        let builder = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"));
-        let builder = if golemdb {
-            builder.golemdb_store()
-        } else {
-            builder
-        };
-        let mut node = builder.spawn();
-        let signer: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
-        let caller = signer.address();
-        let client = connect(&node.http_url(), signer);
-        node.wait_ready(&client, READY).await;
-        let store = if golemdb { "GolemDB" } else { "memory" };
+    let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth")).spawn();
+    let signer: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
+    let caller = signer.address();
+    let client = connect(&node.http_url(), signer);
+    node.wait_ready(&client, READY).await;
 
-        let provider = client.provider();
-        const FEE_CAP: u128 = 3_000_000_000;
-        const TIP: u128 = 1_000_000_000;
-        const VALUE: u128 = 1_000;
-        const STORAGE_GAS: u128 = 17;
-        let pool_before = provider.get_balance(ARKIV_ADDRESS).await.unwrap();
-        let sender_before = provider.get_balance(caller).await.unwrap();
+    let provider = client.provider();
+    const FEE_CAP: u128 = 3_000_000_000;
+    const TIP: u128 = 1_000_000_000;
+    const VALUE: u128 = 1_000;
+    const STORAGE_GAS: u128 = 17;
+    let pool_before = provider.get_balance(ARKIV_ADDRESS).await.unwrap();
+    let sender_before = provider.get_balance(caller).await.unwrap();
 
-        let tag = Attribute::from_value(
-            Ident32::encode("tag").unwrap(),
-            &AttributeValue::Str("blue".into()),
-            true,
-        )
+    let tag = Attribute::from_value(
+        Ident32::encode("tag").unwrap(),
+        &AttributeValue::Str("blue".into()),
+        true,
+    )
+    .unwrap();
+    let receipt = IEntityRegistry::new(ARKIV_ADDRESS, provider)
+        .execute(vec![Operation::create(0, 0, 1_000, 0, vec![tag])])
+        .value(U256::from(VALUE))
+        .max_fee_per_gas(FEE_CAP)
+        .max_priority_fee_per_gas(TIP)
+        .send()
+        .await
+        .expect("the pool accepts a create with value")
+        .get_receipt()
+        .await
+        .expect("mined");
+    assert!(receipt.status(), "the create succeeds");
+
+    let block = provider
+        .get_block_by_number(receipt.block_number.expect("mined").into())
+        .await
+        .unwrap()
+        .expect("the receipt's block exists");
+    let base_fee = u128::from(block.header.base_fee_per_gas.expect("post-London"));
+    let gas_used = u128::from(receipt.gas_used);
+    let effective = receipt.effective_gas_price;
+    assert_eq!(effective, (base_fee + TIP).min(FEE_CAP));
+
+    let pool_after = provider.get_balance(ARKIV_ADDRESS).await.unwrap();
+    assert_eq!(
+        pool_after - pool_before,
+        U256::from(STORAGE_GAS * base_fee + VALUE),
+        "the pool gets base_fee × storage_gas + value",
+    );
+    let sender_after = provider.get_balance(caller).await.unwrap();
+    assert_eq!(
+        sender_before - sender_after,
+        U256::from(VALUE + gas_used * effective),
+        "the sender pays value + gas_used × effectiveGasPrice",
+    );
+    // The dev miner picks a fresh random beneficiary per block, so its
+    // balance is exactly this block's tips.
+    let tips = provider
+        .get_balance(block.header.beneficiary)
+        .await
         .unwrap();
-        let receipt = IEntityRegistry::new(ARKIV_ADDRESS, provider)
-            .execute(vec![Operation::create(0, 0, 1_000, 0, vec![tag])])
-            .value(U256::from(VALUE))
-            .max_fee_per_gas(FEE_CAP)
-            .max_priority_fee_per_gas(TIP)
-            .send()
-            .await
-            .expect("the pool accepts a create with value")
-            .get_receipt()
-            .await
-            .expect("mined");
-        assert!(receipt.status(), "{store}: the create succeeds");
-
-        let block = provider
-            .get_block_by_number(receipt.block_number.expect("mined").into())
-            .await
-            .unwrap()
-            .expect("the receipt's block exists");
-        let base_fee = u128::from(block.header.base_fee_per_gas.expect("post-London"));
-        let gas_used = u128::from(receipt.gas_used);
-        let effective = receipt.effective_gas_price;
-        assert_eq!(effective, (base_fee + TIP).min(FEE_CAP), "{store}");
-
-        let pool_after = provider.get_balance(ARKIV_ADDRESS).await.unwrap();
-        assert_eq!(
-            pool_after - pool_before,
-            U256::from(STORAGE_GAS * base_fee + VALUE),
-            "{store}: the pool gets base_fee × storage_gas + value",
-        );
-        let sender_after = provider.get_balance(caller).await.unwrap();
-        assert_eq!(
-            sender_before - sender_after,
-            U256::from(VALUE + gas_used * effective),
-            "{store}: the sender pays value + gas_used × effectiveGasPrice",
-        );
-        // The dev miner picks a fresh random beneficiary per block, so its
-        // balance is exactly this block's tips.
-        let tips = provider
-            .get_balance(block.header.beneficiary)
-            .await
-            .unwrap();
-        assert_eq!(
-            tips,
-            U256::from(gas_used * (effective - base_fee)),
-            "{store}: the beneficiary gets the tip; the rest of the base fee is burned",
-        );
-    }
+    assert_eq!(
+        tips,
+        U256::from(gas_used * (effective - base_fee)),
+        "the beneficiary gets the tip; the rest of the base fee is burned",
+    );
 }
 
 /// One entity transaction's fee, split as the executor charged it. Storage gas
@@ -3148,7 +3169,7 @@ const USD_PER_GLM_DECIMALS: u32 = 1;
 /// the storage an extend buys does grow with it, and is not compute.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ops_that_leave_the_attributes_alone_cost_the_same_however_large_the_entity() {
-    let (_node, client, _, _) = spawn_on(true).await;
+    let (_node, client, _) = spawn_dev(DEV_KEY_0).await;
     let mut keys = Vec::new();
     for size in [16, 100 * 1024, 16, 100 * 1024] {
         let create = create_op(5000, Bytes::from(vec![0x5a; size]), vec![]);
@@ -3218,26 +3239,6 @@ fn storage_gas(units: u128, blocks: u128) -> u128 {
     (units * blocks * 14).div_ceil(1_000_000)
 }
 
-/// A node on the in-process store or on GolemDB, a signing client for the first
-/// dev key, its address, and the store's name for the output.
-async fn spawn_on(
-    golemdb: bool,
-) -> (
-    arkiv_harness::Node,
-    ArkivClient<impl Provider + Clone>,
-    Address,
-    &'static str,
-) {
-    let builder = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"));
-    let (builder, store) = if golemdb {
-        (builder.golemdb_store(), "GolemDB")
-    } else {
-        (builder.memory_store(), "memory")
-    };
-    let (node, client, caller) = spawn_dev_with(builder, DEV_KEY_0).await;
-    (node, client, caller, store)
-}
-
 /// The key `caller`'s next create mints, from its minting nonce, and the nonce.
 async fn predict_key(client: &ArkivClient<impl Provider + Clone>, caller: Address) -> (u64, B256) {
     let nonce = IEntityRegistry::new(ARKIV_ADDRESS, client.provider())
@@ -3264,10 +3265,10 @@ fn str_attr(name: &str, value: &str, indexed: bool) -> Attribute {
     .unwrap()
 }
 
-/// The fee table's header, for `store`.
-fn print_fee_header(store: &str) {
+/// The fee table's header.
+fn print_fee_header() {
     println!(
-        "[{store}] {:<9} {:>6} {:>10} {:>12} {:>12} {:>10} {:>18} {:>14} {:>14}",
+        "{:<9} {:>6} {:>10} {:>12} {:>12} {:>10} {:>18} {:>14} {:>14}",
         "op",
         "block",
         "gas used",
@@ -3281,10 +3282,10 @@ fn print_fee_header(store: &str) {
 }
 
 /// One row of the fee table.
-fn print_fee(store: &str, op: &str, fee: &FeeBreakdown) {
+fn print_fee(op: &str, fee: &FeeBreakdown) {
     let wei = fee.gas_used * fee.effective_gas_price;
     println!(
-        "[{store}] {op:<9} {:>6} {:>10} {:>12} {:>12} {:>10} {:>18} {:>14} {:>14}",
+        "{op:<9} {:>6} {:>10} {:>12} {:>12} {:>10} {:>18} {:>14} {:>14}",
         fee.block,
         fee.gas_used,
         fee.compute_gas,
@@ -3297,9 +3298,9 @@ fn print_fee(store: &str, op: &str, fee: &FeeBreakdown) {
 }
 
 /// A create, a patch and an extend of the entity it created, each its own
-/// signed transaction, on the in-process store and on GolemDB. The test predicts the
-/// entity's key before the create, and prints each transaction's fee split into
-/// compute and storage gas. Run it with `--no-capture` to see the output:
+/// signed transaction. The test predicts the entity's key before the create,
+/// and prints each transaction's fee split into compute and storage gas. Run it
+/// with `--no-capture` to see the output:
 ///
 /// ```sh
 /// cargo nextest run -p arkiv-reth --test e2e --no-capture -- a_create_a_patch
@@ -3319,86 +3320,79 @@ fn print_fee(store: &str, op: &str, fee: &FeeBreakdown) {
 async fn a_create_a_patch_and_an_extend_show_their_compute_and_storage_gas() {
     const LIFETIME: u64 = 1_000;
     const MONTH: u64 = 1_314_000;
-    // Only GolemDB reports record sizes; the in-memory mock reports none.
-    for golemdb in [true] {
-        let (mut node, client, caller, store) = spawn_on(golemdb).await;
-        let attr = str_attr;
-        let print = |op: &str, fee: &FeeBreakdown| print_fee(store, op, fee);
+    let (mut node, client, caller) = spawn_dev(DEV_KEY_0).await;
+    let attr = str_attr;
 
-        let (nonce, key) = predict_key(&client, caller).await;
-        assert!(client.get_entity(key).await.is_null(), "{store}: not yet");
-        println!("[{store}] entity key {key:#x} predicted from minting nonce {nonce}");
-        print_fee_header(store);
+    let (nonce, key) = predict_key(&client, caller).await;
+    assert!(client.get_entity(key).await.is_null(), "not yet");
+    println!("entity key {key:#x} predicted from minting nonce {nonce}");
+    print_fee_header();
 
-        let create = send_and_break_down(
-            &client,
-            vec![Operation::create(
-                0,
-                0,
-                LIFETIME,
-                0,
-                vec![
-                    attr("tag", "blue", true),
-                    attr("note", "hello world", false),
-                ],
-            )],
-        )
-        .await;
-        print("create", &create);
-        let entity = client.get_entity(key).await;
-        assert!(
-            !entity.is_null(),
-            "{store}: the create minted the predicted key"
-        );
-        assert_eq!(attr_value(&entity, "tag"), "blue", "{store}");
-        assert_eq!(attr_value(&entity, "note"), "hello world", "{store}");
-        let expires_at = hex_quantity(&entity["expiresAt"]);
-        assert_eq!(expires_at, create.block + LIFETIME, "{store}");
-        assert_eq!(
-            create.storage_gas,
-            storage_gas(1_283, u128::from(LIFETIME)),
-            "{store}: the create buys its record for its lifetime"
-        );
+    let create = send_and_break_down(
+        &client,
+        vec![Operation::create(
+            0,
+            0,
+            LIFETIME,
+            0,
+            vec![
+                attr("tag", "blue", true),
+                attr("note", "hello world", false),
+            ],
+        )],
+    )
+    .await;
+    print_fee("create", &create);
+    let entity = client.get_entity(key).await;
+    assert!(!entity.is_null(), "the create minted the predicted key");
+    assert_eq!(attr_value(&entity, "tag"), "blue");
+    assert_eq!(attr_value(&entity, "note"), "hello world");
+    let expires_at = hex_quantity(&entity["expiresAt"]);
+    assert_eq!(expires_at, create.block + LIFETIME);
+    assert_eq!(
+        create.storage_gas,
+        storage_gas(1_283, u128::from(LIFETIME)),
+        "the create buys its record for its lifetime"
+    );
 
-        let patch = send_and_break_down(
-            &client,
-            vec![Operation::patch(key, vec![attr("memo", "patched", false)])],
-        )
-        .await;
-        print("patch", &patch);
-        let entity = client.get_entity(key).await;
-        assert_eq!(attr_value(&entity, "memo"), "patched", "{store}");
-        assert_eq!(attr_value(&entity, "note"), "hello world", "{store}");
-        assert_eq!(
-            patch.storage_gas,
-            storage_gas(84, u128::from(expires_at - patch.block)),
-            "{store}: the patch buys its growth for the blocks left"
-        );
+    let patch = send_and_break_down(
+        &client,
+        vec![Operation::patch(key, vec![attr("memo", "patched", false)])],
+    )
+    .await;
+    print_fee("patch", &patch);
+    let entity = client.get_entity(key).await;
+    assert_eq!(attr_value(&entity, "memo"), "patched");
+    assert_eq!(attr_value(&entity, "note"), "hello world");
+    assert_eq!(
+        patch.storage_gas,
+        storage_gas(84, u128::from(expires_at - patch.block)),
+        "the patch buys its growth for the blocks left"
+    );
 
-        let extend = send_and_break_down(
-            &client,
-            vec![Operation::extend_expiry(key, expires_at + MONTH, 0)],
-        )
-        .await;
-        print("extend", &extend);
-        let entity = client.get_entity(key).await;
-        assert_eq!(
-            hex_quantity(&entity["expiresAt"]),
-            expires_at + MONTH,
-            "{store}: a month later"
-        );
-        assert_eq!(
-            extend.storage_gas,
-            storage_gas(1_367, u128::from(MONTH)),
-            "{store}: the extend buys the record for the added blocks only"
-        );
-        node.terminate();
-    }
+    let extend = send_and_break_down(
+        &client,
+        vec![Operation::extend_expiry(key, expires_at + MONTH, 0)],
+    )
+    .await;
+    print_fee("extend", &extend);
+    let entity = client.get_entity(key).await;
+    assert_eq!(
+        hex_quantity(&entity["expiresAt"]),
+        expires_at + MONTH,
+        "a month later"
+    );
+    assert_eq!(
+        extend.storage_gas,
+        storage_gas(1_367, u128::from(MONTH)),
+        "the extend buys the record for the added blocks only"
+    );
+    node.terminate();
 }
 
 /// Estimates price storage like inclusion, each one isolated from the one
-/// before it, and a patch that shrinks an entity buys no storage, on the
-/// in-process store and on GolemDB. Run with `--no-capture` for the fee table.
+/// before it, and a patch that shrinks an entity buys no storage. Run with
+/// `--no-capture` for the fee table.
 ///
 /// Each growing operation is estimated twice: a probe whose writes outlived it
 /// would show the second estimate the first one's growth or extension, and price
@@ -3412,77 +3406,74 @@ async fn a_create_a_patch_and_an_extend_show_their_compute_and_storage_gas() {
 async fn estimates_are_isolated_and_a_shrinking_patch_buys_no_storage() {
     const LIFETIME: u64 = 1_000;
     const MONTH: u64 = 1_314_000;
-    // Only GolemDB reports record sizes; the in-memory mock reports none.
-    for golemdb in [true] {
-        let (mut node, client, caller, store) = spawn_on(golemdb).await;
-        let (_, key) = predict_key(&client, caller).await;
-        print_fee_header(store);
+    let (mut node, client, caller) = spawn_dev(DEV_KEY_0).await;
+    let (_, key) = predict_key(&client, caller).await;
+    print_fee_header();
 
-        let create = send_and_break_down(
-            &client,
-            vec![Operation::create(
-                0,
-                0,
-                LIFETIME,
-                0,
-                vec![
-                    str_attr("tag", "blue", true),
-                    str_attr("note", "hello world", false),
-                ],
-            )],
-        )
-        .await;
-        print_fee(store, "create", &create);
-        let expires_at = hex_quantity(&client.get_entity(key).await["expiresAt"]);
+    let create = send_and_break_down(
+        &client,
+        vec![Operation::create(
+            0,
+            0,
+            LIFETIME,
+            0,
+            vec![
+                str_attr("tag", "blue", true),
+                str_attr("note", "hello world", false),
+            ],
+        )],
+    )
+    .await;
+    print_fee("create", &create);
+    let expires_at = hex_quantity(&client.get_entity(key).await["expiresAt"]);
 
-        let grow = vec![Operation::patch(
+    let grow = vec![Operation::patch(
+        key,
+        vec![str_attr("memo", "patched", false)],
+    )];
+    let estimate = estimate_twice(&client, grow.clone()).await;
+    let (ok, patch) = send_with_gas_and_break_down(&client, grow, estimate).await;
+    print_fee("patch +", &patch);
+    assert!(ok, "the estimate covers the patch");
+    assert!(patch.gas_used <= u128::from(estimate));
+    assert_eq!(
+        patch.storage_gas,
+        storage_gas(84, u128::from(expires_at - patch.block)),
+        "the patch buys its growth"
+    );
+
+    let extend = vec![Operation::extend_expiry(key, expires_at + MONTH, 0)];
+    let estimate = estimate_twice(&client, extend.clone()).await;
+    let (ok, extended) = send_with_gas_and_break_down(&client, extend, estimate).await;
+    print_fee("extend", &extended);
+    assert!(ok, "the estimate covers the extend");
+    assert!(extended.gas_used <= u128::from(estimate));
+    assert_eq!(
+        extended.storage_gas,
+        storage_gas(1_367, u128::from(MONTH)),
+        "the extend buys the added blocks"
+    );
+
+    let shrink = send_and_break_down(
+        &client,
+        vec![Operation::patch(
             key,
-            vec![str_attr("memo", "patched", false)],
-        )];
-        let estimate = estimate_twice(&client, grow.clone()).await;
-        let (ok, patch) = send_with_gas_and_break_down(&client, grow, estimate).await;
-        print_fee(store, "patch +", &patch);
-        assert!(ok, "{store}: the estimate covers the patch");
-        assert!(patch.gas_used <= u128::from(estimate), "{store}");
-        assert_eq!(
-            patch.storage_gas,
-            storage_gas(84, u128::from(expires_at - patch.block)),
-            "{store}: the patch buys its growth"
-        );
-
-        let extend = vec![Operation::extend_expiry(key, expires_at + MONTH, 0)];
-        let estimate = estimate_twice(&client, extend.clone()).await;
-        let (ok, extended) = send_with_gas_and_break_down(&client, extend, estimate).await;
-        print_fee(store, "extend", &extended);
-        assert!(ok, "{store}: the estimate covers the extend");
-        assert!(extended.gas_used <= u128::from(estimate), "{store}");
-        assert_eq!(
-            extended.storage_gas,
-            storage_gas(1_367, u128::from(MONTH)),
-            "{store}: the extend buys the added blocks"
-        );
-
-        let shrink = send_and_break_down(
-            &client,
-            vec![Operation::patch(
-                key,
-                vec![Attribute::tombstone(Ident32::encode("note").unwrap())],
-            )],
-        )
-        .await;
-        print_fee(store, "patch -", &shrink);
-        assert_eq!(shrink.storage_gas, 0, "{store}: a shrink buys nothing");
-        let entity = client.get_entity(key).await;
-        assert!(attr_value(&entity, "note").is_null(), "{store}: note unset");
-        assert_eq!(attr_value(&entity, "memo"), "patched", "{store}");
-        node.terminate();
-    }
+            vec![Attribute::tombstone(Ident32::encode("note").unwrap())],
+        )],
+    )
+    .await;
+    print_fee("patch -", &shrink);
+    assert_eq!(shrink.storage_gas, 0, "a shrink buys nothing");
+    let entity = client.get_entity(key).await;
+    assert!(attr_value(&entity, "note").is_null(), "note unset");
+    assert_eq!(attr_value(&entity, "memo"), "patched");
+    node.terminate();
 }
 
 /// A create whose storage gas does not fit its gas limit reverts out of gas:
 /// it pays all the gas it supplied, leaves no entity at the predicted key,
-/// mints nothing, and credits the pool nothing. On the in-process store and on
-/// GolemDB; run with `--no-capture` for the fee table.
+/// mints nothing, and credits the pool nothing. Run with `--no-capture` for the
+/// fee table.
 ///
 /// The gas limit is the estimate of the same create for a short lifetime, plus
 /// 10,000. The two lifetimes, 0x010000 and 0x6a0000 blocks, take one non-zero
@@ -3495,50 +3486,37 @@ async fn storage_that_does_not_fit_runs_a_create_out_of_gas() {
     const SHORT: u64 = 0x01_0000;
     const LONG: u64 = 0x6a_0000;
     let payload = Bytes::from(vec![0xab; 1_000]);
-    // Only GolemDB reports record sizes; the in-memory mock reports none.
-    for golemdb in [true] {
-        let (mut node, client, caller, store) = spawn_on(golemdb).await;
-        let (nonce, key) = predict_key(&client, caller).await;
-        print_fee_header(store);
+    let (mut node, client, caller) = spawn_dev(DEV_KEY_0).await;
+    let (nonce, key) = predict_key(&client, caller).await;
+    print_fee_header();
 
-        let short = estimate_twice(&client, vec![create_op(SHORT, payload.clone(), vec![])]).await;
-        let gas = short + 10_000;
-        let (ok, create) = send_with_gas_and_break_down(
-            &client,
-            vec![create_op(LONG, payload.clone(), vec![])],
-            gas,
-        )
-        .await;
-        print_fee(store, "create", &create);
-        assert!(!ok, "{store}: the create reverts");
-        assert_eq!(
-            create.gas_used,
-            u128::from(gas),
-            "{store}: out of gas pays all"
-        );
-        assert_eq!(create.storage_gas, 0, "{store}: the pool gets nothing");
-        assert!(client.get_entity(key).await.is_null(), "{store}: no entity");
-        assert_eq!(
-            predict_key(&client, caller).await.0,
-            nonce,
-            "{store}: nothing minted"
-        );
-        node.terminate();
-    }
+    let short = estimate_twice(&client, vec![create_op(SHORT, payload.clone(), vec![])]).await;
+    let gas = short + 10_000;
+    let (ok, create) =
+        send_with_gas_and_break_down(&client, vec![create_op(LONG, payload.clone(), vec![])], gas)
+            .await;
+    print_fee("create", &create);
+    assert!(!ok, "the create reverts");
+    assert_eq!(create.gas_used, u128::from(gas), "out of gas pays all");
+    assert_eq!(create.storage_gas, 0, "the pool gets nothing");
+    assert!(client.get_entity(key).await.is_null(), "no entity");
+    assert_eq!(
+        predict_key(&client, caller).await.0,
+        nonce,
+        "nothing minted"
+    );
+    node.terminate();
 }
 
 /// A transaction and its receipt read back by hash from the append-only tier,
 /// with every other source of the answer removed.
 ///
-/// Getting a read to actually reach the tier takes three things, and leaving
+/// Getting a read to actually reach the tier takes two things, and leaving
 /// out any one of them makes the test prove nothing:
 ///
 /// * **A restart.** `eth_getTransactionByHash` consults reth's in-memory RPC
 ///   cache first and only calls the provider on a miss, so a freshly mined
 ///   transaction is always a cache hit.
-/// * **A store that outlives the process.** The in-process store does not,
-///   so after a restart the tier would be empty and the provider would fall
-///   back to reth. Hence GolemDB on disk.
 /// * **More than `DEFAULT_PERSISTENCE_THRESHOLD` blocks**, which is 50.
 ///   Below it reth has written nothing to its own database, so a restart
 ///   loses the block entirely and there is nothing to read either way.
@@ -3553,7 +3531,6 @@ async fn storage_that_does_not_fit_runs_a_create_out_of_gas() {
 async fn a_transaction_and_receipt_are_read_from_the_tier() {
     let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))
         .block_time("50ms")
-        .golemdb_store()
         .spawn();
     let signer: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
     let client = connect(&node.http_url(), signer);

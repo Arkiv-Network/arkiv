@@ -84,9 +84,7 @@ async fn create_and_wait(client: &ArkivClient<impl Provider + Clone>) -> Transac
 /// and by query. Both reads must find it, every round.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_read_right_after_a_receipt_sees_its_write_on_golemdb() {
-    let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))
-        .golemdb_store()
-        .spawn();
+    let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth")).spawn();
     let signer: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
     let client = connect(&node.http_url(), signer);
     node.wait_ready(&client, READY).await;

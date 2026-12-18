@@ -87,8 +87,6 @@ hash, and reopening a database with changed genesis pricing fails. These are
 breaking genesis changes: development chains need fresh databases, with no
 migration of existing chain state provided.
 
-Experimental MemStore and Valkey receive the genesis model explicitly in memory.
-They do not persist or update pricing models and are not consensus backends.
 Unconfigured stores fail pricing inspection; test fixtures must supply values.
 
 ### History retention
@@ -149,7 +147,7 @@ Values are placeholders.
 | `config`, `difficulty`, … | Standard, chain config | reth chain spec | done |
 | `gasLimit` | Standard, block 0's gas limit, and the limit every later block moves towards unless `--builder.gaslimit` names another | header; block builder's target | done |
 | `baseFeePerGas` | Standard, genesis base fee, and the chain's `min_base_fee` floor | header; base-fee rule | done |
-| `alloc` | Standard, prefunded accounts: `balance`, optional `nonce` | one user record per address (`$balance`, `$nonce`) | done on MemStore/Valkey |
+| `alloc` | Standard, prefunded accounts: `balance`, optional `nonce` | one user record per address (`$balance`, `$nonce`) | done |
 | `golemdb.encoding` | Custom, consensus encoding rules: hash function and Roaring serialization version; both determine the roots | stored by GolemDB (superblock `hash_fn`, `roaring`) | planned (phase 1) |
 | `golemdb.#params` | Custom, chain parameters, immutable after genesis | `#params` (record 0) | cell limits: phase 1; the rest: phase 3 |
 | `golemdb.@meteringModel` | Custom, GolemDB and host (Arkiv) code versions of model 1; activation is always commit 0 | `@meteringModel` (record 32) | pricing implemented via `golemdb.metering`; target JSON layout planned |
@@ -208,7 +206,7 @@ Values are placeholders.
 | ID | Question | Proposal |
 | --- | --- | --- |
 | G1 | Which root goes into the genesis header? | GolemDB's global root: it covers the index as well as the cells. |
-| G2 | Which store backend is consensus? | GolemDB. MemStore and Valkey predate it and remain as demonstrations of the store abstraction; they receive explicit genesis pricing for experiments, but do not persist or activate pricing models. |
+| G2 | Which store backend is consensus? | GolemDB. |
 | G3 | How does a node reject a genesis or a database it cannot run? | GolemDB and Arkiv each expose a function returning the sets of versions they support: GolemDB its `format`s, hash functions, `roaring` versions and GolemDB code versions; Arkiv its host code versions. A genesis whose `encoding` or `@meteringModel` names an unsupported value is refused. On opening an existing (for example prefilled) database, the node checks the superblock and the **active** model against the same sets and refuses on mismatch. A pending model with an unsupported version only warns: GolemDB halts the node at its activation. |
 | G4 | Values: cell limits, weights, `arkiv_state` seed (tokenomics O6, O9). | open |
 
@@ -269,7 +267,7 @@ How the chain removes expired entities. Without the field, the purge step that r
 
 `strategy` names the rules the step follows: which expired entities it removes first, and how it decides when a block has done enough. The rules are in the node's code. The other fields are that strategy's own settings, so each strategy has its own.
 
-The only strategy today is `creation_order`. It takes the entities whose expiry block has come, as the parent block's state lists them, in the order they were created, skips any that the block's transactions already removed, and stops at the first one that does not fit the work left. What it did not get to waits for the next block. Finding the entities can read every expired entity still stored, so `creation_order` is for tests, not for production. The order is GolemDB's; the in-memory store lists them by key.
+The only strategy today is `creation_order`. It takes the entities whose expiry block has come, as the parent block's state lists them, in the order they were created, skips any that the block's transactions already removed, and stops at the first one that does not fit the work left. What it did not get to waits for the next block. Finding the entities can read every expired entity still stored, so `creation_order` is for tests, not for production. The order is GolemDB's.
 
 `work_limit` is the most deletion work one block's step may do. Removing an entity counts as its deletion cost, `purge_cost`: 10,000, plus 5,000 for each indexed attribute, which is what the purge transaction pays for the same removal in gas. It is not block gas, and nobody pays for it.
 
@@ -285,7 +283,7 @@ support and the other target-layout changes remain planned.
 
 | Phase | Work | Done when | Blocked by |
 | --- | --- | --- | --- |
-| 1 | **Store-committed genesis on GolemDB.** Run the node on `GolemDbStore`. Parse `arkiv.golemdb` (`encoding`, cell limits in `#params`) in the chain-spec parser. Compute the genesis root without the real store (apply the genesis to an in-memory GolemDB), set the genesis header's `stateRoot` to it, then compute the genesis hash. Change `GolemDbStore::open(directory, genesis)` to take that genesis (settings, accounts from `alloc` in order, genesis hash) as a required argument in place of the hardcoded config: create an empty store from it as one commit 0, check an existing one against its hash. MemStore and Valkey remain experimental (G2). | Same file → same genesis hash on two nodes; changing any `alloc` balance or cell limit → different hash; reopening with a changed file fails. | node on GolemDB |
+| 1 | **Store-committed genesis on GolemDB.** Run the node on `GolemDbStore`. Parse `arkiv.golemdb` (`encoding`, cell limits in `#params`) in the chain-spec parser. Compute the genesis root without the real store (apply the genesis to an in-memory GolemDB), set the genesis header's `stateRoot` to it, then compute the genesis hash. Change `GolemDbStore::open(directory, genesis)` to take that genesis (settings, accounts from `alloc` in order, genesis hash) as a required argument in place of the hardcoded config: create an empty store from it as one commit 0, check an existing one against its hash. | Same file → same genesis hash on two nodes; changing any `alloc` balance or cell limit → different hash; reopening with a changed file fails. | node on GolemDB |
 | 2 | **Accounts end to end.** e2e test: a genesis file funds an address, `eth_getBalance(addr, "0x0")` returns it, and that address can send a transaction. | Test green on GolemDB. | 1 |
 | 3 | **Full `#params`, metering and versions.** Accept the remaining `#params` cells, `@meteringModel` and `@modelWeight` as GolemDB implements them; declare Arkiv's `host.*` weight list (host code version 1); add the version functions and checks of G3. | Fee schedule readable from the pricing snapshot at block 0; a genesis or database with an unsupported version is refused. | GolemDB D9 and `#params` |
 | 4 | **`arkiv_state`.** Create it from `arkiv.arkiv_state` as the first user record. | Pool balance readable at block 0. | tokenomics implementation, G4 |

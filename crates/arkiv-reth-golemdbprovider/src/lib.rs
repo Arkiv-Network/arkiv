@@ -1899,8 +1899,6 @@ const fn _satisfies_full_provider<N: ProviderNodeTypes>() {
 pub struct ArkivProviderBuilder {
     store: HostStore,
     seals: std::sync::Arc<arkiv_reth_statemanager::BlockSeals>,
-    /// Whether the store's genesis commit must have block 0's `stateRoot`.
-    check_genesis_root: bool,
     /// For a chain whose block 0 comes from a prefill, its genesis file's
     /// prefill hash; `None` otherwise.
     prefill: Option<[u8; 32]>,
@@ -1909,7 +1907,8 @@ pub struct ArkivProviderBuilder {
 impl ArkivProviderBuilder {
     /// Build providers over this store, promoting seals from this registry and
     /// seeding a fresh store with the chain's genesis accounts. GolemDB has
-    /// already persisted the pricing model when the store is opened.
+    /// already persisted the pricing model when the store is opened. A store
+    /// whose genesis commit lacks block 0's `stateRoot` is refused.
     pub const fn new(
         store: HostStore,
         seals: std::sync::Arc<arkiv_reth_statemanager::BlockSeals>,
@@ -1917,16 +1916,8 @@ impl ArkivProviderBuilder {
         Self {
             store,
             seals,
-            check_genesis_root: false,
             prefill: None,
         }
-    }
-
-    /// Refuse to start unless the store's genesis commit has block 0's
-    /// `stateRoot`. For a store whose root block 0's header carries: GolemDB.
-    pub const fn check_genesis_root(mut self, check: bool) -> Self {
-        self.check_genesis_root = check;
-        self
     }
 
     /// For a chain whose block 0 comes from a prefill (its genesis file sets
@@ -1980,13 +1971,11 @@ impl<N: ProviderNodeTypes<Primitives = reth_ethereum::EthPrimitives>> EngineProv
                 "genesis allocation written to the Arkiv store",
             );
         }
-        if self.check_genesis_root {
-            check_genesis_root(
-                &self.store,
-                genesis_hash.0,
-                spec.genesis_header().state_root().0,
-            )?;
-        }
+        check_genesis_root(
+            &self.store,
+            genesis_hash.0,
+            spec.genesis_header().state_root().0,
+        )?;
 
         // Anchor the overlays on the store's head, not on reth's stage
         // checkpoints.
