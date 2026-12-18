@@ -1,0 +1,40 @@
+name: dependencies
+
+# Checks dependency licenses, bans and sources against deny.toml whenever the
+# dependency graph or the policy changes.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**/Cargo.toml"
+      - Cargo.lock
+      - deny.toml
+      - just/code_check.just
+      - .github/workflows/dependencies.yml
+  pull_request:
+    paths:
+      - "**/Cargo.toml"
+      - Cargo.lock
+      - deny.toml
+      - just/code_check.just
+      - .github/workflows/dependencies.yml
+  workflow_dispatch:
+
+# A newer run on the same branch cancels the one in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@just
+      - uses: taiki-e/install-action@cargo-deny
+      - run: just deny

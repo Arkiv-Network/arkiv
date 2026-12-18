@@ -61,6 +61,7 @@ them all.
 just build                     # build the workspace
 just test                      # nextest, then the doc tests
 just check_code                # rustfmt check + clippy, as CI gates them
+just deny                      # cargo-deny: dependency licenses, bans, sources
 just kurtosis_up               # build arkiv-reth image, run devnet
 just kurtosis_up_prebuilt      # the same, on the binary `just build` made
 just kurtosis_down             # tear down
@@ -78,15 +79,17 @@ Scaffold only — the workspace builds and the devnet is wired; real harness log
 
 ## Development
 
-CI runs three workflows: 
+CI workflows include:
 
 - `[rust.yml](./.github/workflows/rust.yml)`: 🦀 Rust checks and 🐳 Docker publishing for
 `arkiv-reth` and `arkiv-reth-dev`.
 - `[lint.yml](./.github/workflows/lint.yml)`: 🐍 Linting and formatting with [Black]((https://black.readthedocs.io)) over the Python scripts, using configs from `[pyproject.toml](./pyproject.toml)`.
 - `[kurtosis.yml](./.github/workflows/kurtosis.yml)`: 🧪 the two-node sequencer/follower smoke test, followed by the SDK integration tests in `kurtosis/integration`.
+- `[dependencies.yml](./.github/workflows/dependencies.yml)`: 📦 `just deny`
+([cargo-deny](https://github.com/EmbarkStudios/cargo-deny)) over dependency licenses, bans and sources, when dependencies change.
 
 The workflows run the same `just` recipes you run locally, so a green
-`just check_code` and `just test` mean the same as CI's checks. Only the CI
+`just check_code`, `just test` and `just deny` mean the same as CI's checks. Only the CI
 plumbing — runner setup, the shared build caches, artifacts and image
 publishing — lives in the workflow files.
 
@@ -124,3 +127,17 @@ git push origin v0.2.0
 **GitHub UI** — [Releases](https://github.com/Arkiv-Network/arkiv/releases) → *Draft a new release* → *Choose a tag* → type the new `vX.Y.Z` and pick *Create new tag on publish* (target: `main`) → *Publish release*.
 
 Either way, the build shows up under [Actions → rust](https://github.com/Arkiv-Network/arkiv/actions/workflows/rust.yml); images appear on GHCR when the `docker` job finishes (~1 h, cold build).
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <http://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.
