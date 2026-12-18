@@ -4,8 +4,8 @@
 //! *transcription*, not an adaptation: the real store must drop in behind this
 //! trait unchanged, so where the spec and Arkiv's existing
 //! [`statemanager`](crate::statemanager) traits disagree, this module follows
-//! the spec. The conformance suite ([`conformance`]) is the contract both the
-//! reference implementation and the real store are held to.
+//! the spec. The conformance suite ([`conformance`]) is the contract the store
+//! is held to.
 //!
 //! # Shape
 //!
@@ -637,7 +637,7 @@ pub enum SortDirection {
 /// over its records at the commit, fixed for that commit, so the same query
 /// lists the same records in the same order and pages taken by offset
 /// partition the matches, but not necessarily key order. GolemDB's is the
-/// order the records were created in; the reference store's is key order.
+/// order the records were created in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sort {
     pub cell: CellName,
@@ -799,34 +799,27 @@ pub struct PricingSnapshot {
 
 /// The backing store, as `golem-db-api.md` specifies it.
 ///
-/// Implementations: the in-memory reference (`arkiv-store-mem`), and the real
-/// store. Both are held to [`conformance`].
+/// The real store implements it, held to [`conformance`].
 ///
 /// # This is a handle, not the data
 ///
 /// Every method takes `&self`, writes included. A `Store` value is a *handle
-/// to a database that lives elsewhere* — out of process, for the real one.
-/// Writing through it changes the database, not the handle.
+/// to a database*, not the database. Writing through it changes the database,
+/// not the handle.
 ///
 /// So `&mut self` on a write was never describing mutation of the receiver.
 /// It was claiming exclusive access to the database, which a handle does not
-/// have and cannot get — the real store is a server, and this process is one
-/// of its clients.
+/// have and cannot get — every clone of the handle reaches the same database.
 ///
 /// Concurrency control is therefore the store's own job, and it is already in
 /// this API: [`StoreError::Conflict`]. `commit` fails if head moved, and the
 /// lineage never forks — competing candidates are branches until one commits.
 /// A `&mut self` seam adds a
 /// compile-time exclusion on top of that, which is redundant where it holds
-/// and false where it matters — it cannot reach another process.
+/// and false where it matters — it cannot reach another handle.
 ///
 /// What it costs is the thing a host actually needs: [`Arc<T>`] is a `Store`,
 /// so one store can serve many concurrently open views.
-///
-/// Interior mutability is only needed by an implementation that *is* the
-/// data — the in-memory reference store, which holds it in-process and
-/// pays a `RefCell` for the pretence. That is a property of the reference
-/// implementation, not of this seam.
 ///
 /// [`Arc<T>`]: alloc::sync::Arc
 pub trait Store: core::fmt::Debug {
@@ -1583,6 +1576,3 @@ impl Record {
 
 #[cfg(feature = "conformance")]
 pub mod conformance;
-
-#[cfg(feature = "conformance")]
-pub mod reference;

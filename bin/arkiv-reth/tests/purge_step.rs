@@ -39,7 +39,6 @@ async fn spawn() -> (Node, ArkivClient<impl Provider + Clone>) {
     let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))
         .dev(false)
         .chain(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../genesis/dev.json"))
-        .golemdb_store()
         .arg("--log.stdout.filter")
         .arg("info,arkiv::purge=debug,arkiv::timing=debug")
         .arg("--color")

@@ -48,8 +48,7 @@ use crate::segments::SegmentWrite;
 /// object implements its supertrait `Store`, and `Arc<T: Store>` is a `Store` —
 /// so nothing downstream of here has to be generic over the store type.
 /// A node reaches its store from several threads, so the handle is `Send +
-/// Sync`. The real store is both; the reference store is too, since it holds a
-/// lock rather than a cell.
+/// Sync`. The real store is both.
 pub type HostStore = Arc<dyn StoreExt + Send + Sync>;
 
 /// What can go wrong in a [`HostStateView`], over the account backend's error `E`.

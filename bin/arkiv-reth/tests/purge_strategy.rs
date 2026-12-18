@@ -50,7 +50,6 @@ fn genesis_with_purge(dir: &Path) -> PathBuf {
 fn node(genesis: &Path) -> NodeBuilder {
     NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))
         .chain(genesis)
-        .golemdb_store()
         .arg("--log.stdout.filter")
         .arg("info")
         .arg("--color")

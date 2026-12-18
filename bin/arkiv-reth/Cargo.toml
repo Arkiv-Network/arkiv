@@ -40,9 +40,8 @@ reth-node-builder.workspace = true
 reth-storage-overlay.workspace = true
 alloy-rpc-types-engine.workspace = true
 reth-db.workspace = true
-# The node's backing store: GolemDB in the directory ARKIV_STORE_PATH names,
-# or the in-process reference store ARKIV_EXPERIMENTAL_STORE=memory names.
-arkiv-interfaces = { workspace = true, features = ["conformance"] }
+# The node's backing store: GolemDB in the directory ARKIV_STORE_PATH names.
+arkiv-interfaces.workspace = true
 arkiv-golemdb.workspace = true
 arkiv-tokenomics.workspace = true
 arkiv-reth-payload-builder.workspace = true
@@ -76,3 +75,5 @@ serde.workspace = true
 serde_json.workspace = true
 # GolemDB directories for the store-opening unit tests.
 tempfile.workspace = true
+# `query::words::sample`, the values the query tests store.
+arkiv-interfaces = { workspace = true, features = ["conformance"] }
