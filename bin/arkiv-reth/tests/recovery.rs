@@ -20,7 +20,6 @@ use arkiv_harness::{
     ArkivClient, DEV_CHAIN_ID, DEV_KEY_0, DEV_KEY_1, EntityCreationNonce, NodeBuilder, connect,
     derive_entity_address, hex_quantity, result_keys,
 };
-use arkiv_interfaces::constants::rpc_error_codes;
 
 const READY: Duration = Duration::from_secs(90);
 
@@ -279,17 +278,35 @@ async fn golemdb_state_and_balances_survive_shutdown_and_restart() {
         "the delete landed"
     );
 
-    // GolemDB keeps only the head's state, so a read at an older block is
-    // refused as such, not answered from the head or failed as internal.
+    // An entity reads as it was at a past block: before the patch and the
+    // delete. A query there is refused, not answered from the head: GolemDB
+    // runs queries at its head only.
     let created = hex_quantity(&entity_before["createdAt"]);
-    let past = provider
-        .raw_request::<_, serde_json::Value>("arkiv_getEntity".into(), (key(0), created))
-        .await
-        .expect_err("a read at a past block");
+    let entity_at = |key: B256| async move {
+        provider
+            .raw_request::<_, serde_json::Value>("arkiv_getEntity".into(), (key, created))
+            .await
+            .expect("a read at a past block")
+    };
     assert_eq!(
-        past.as_error_resp().map(|error| error.code),
-        Some(rpc_error_codes::BLOCK_UNAVAILABLE.into()),
-        "{past}"
+        attr_value(&entity_at(key(0)).await, "payload"),
+        "0x616c706861",
+        "the entity before the patch"
+    ); // "alpha"
+    assert!(
+        !entity_at(key(1)).await.is_null(),
+        "the entity before the delete"
+    );
+    let past_query = client
+        .query_raw(
+            "*",
+            serde_json::json!({ "atBlock": format!("{created:#x}") }),
+        )
+        .await
+        .expect_err("a query at a past block");
+    assert!(
+        past_query.to_string().contains("at the chain head only"),
+        "{past_query}"
     );
 
     // A plain transfer, so there is a balance to read back.
@@ -321,7 +338,16 @@ async fn golemdb_state_and_balances_survive_shutdown_and_restart() {
         .expect("eth_getBalance");
     assert_eq!(balance_before, funded + U256::from(1_000));
 
+    // The balance at the block before the transfer is the one before it.
     let mined = receipt.block_number.expect("mined");
+    let balance_at = |number| async move {
+        provider
+            .get_balance(recipient)
+            .number(number)
+            .await
+            .expect("eth_getBalance at a past block")
+    };
+    assert_eq!(balance_at(mined - 1).await, funded);
     client
         .wait_for_block(mined + PERSISTED, Duration::from_secs(60))
         .await;
@@ -346,6 +372,16 @@ async fn golemdb_state_and_balances_survive_shutdown_and_restart() {
             .expect("eth_getBalance"),
         balance_before,
         "the balance survives"
+    );
+    assert_eq!(
+        balance_at(mined - 1).await,
+        funded,
+        "and so does the past one"
+    );
+    assert_eq!(
+        attr_value(&entity_at(key(0)).await, "payload"),
+        "0x616c706861",
+        "and the entity as it was"
     );
 
     // Sustained block production and a new write, as above.

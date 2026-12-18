@@ -21,7 +21,7 @@ changing the code and changing the spec).
 
 | ID | Item | Layer | Priority | Status |
 |---|---|---|---|---|
-| [Q1](#q1--not-fails-on-golemdb) | `NOT` fails on GolemDB with an internal error | GolemDB adapter, RPC | P1 | open |
+| [Q1](#q1--not-fails-on-golemdb) | `NOT` fails on GolemDB with an internal error | GolemDB adapter, RPC | P1 | done |
 | [Q2](#q2--golemdb-treats-key-and-bytes32-as-one-type) | GolemDB treats `key` and `bytes32` as one type | GolemDB adapter | P1 | open |
 | [Q3](#q3--range-operators-only-on-numeric-types) | Range operators only on numeric types | parser, store | P1 | done |
 | [Q4](#q4---is-rejected) | `!=` is rejected | parser, AST | P2 | open |
@@ -33,42 +33,37 @@ changing the code and changing the spec).
 | [S1–S6](#spec-text-issues) | Problems in the spec text itself | spec | P2 | open |
 | [D1–D2](#out-of-date-crate-docs) | Out-of-date crate docs | docs | P3 | in progress |
 
-Suggested order: Q1 and Q2 first, since they affect every deployment. Q3 and
+Suggested order: Q2 first, since it affects every deployment. Q1, Q3 and
 Q5 are done, and Q3 unblocks Q4.
 
 ---
 
 ## Q1 — `NOT` fails on GolemDB
 
-**Status:** open · **Priority:** P1
+**Status:** done · **Priority:** P1
 
 **Spec:** `NOT (…)` is the full complement, evaluated against the
 active-entity set.
 
-**Code:** the parser builds `Query::Not`. The GolemDB adapter has no `NOT` and returns
-`StoreError::NotImplemented`. The RPC reports any store error other than a
-dropped state as a generic `-32603` internal error, not as one of the
-query error codes.
-
-GolemDB is the only store, in every deployment and every test. The `NOT`
-tests are ignored until GolemDB answers them.
+**Code:** the parser builds `Query::Not`. GolemDB answers `NOT` natively
+(GolemDB #186): the adapter maps `Filter::Not` to `golemdb::Filter::Not`, the
+full complement over live records. It used to return
+`StoreError::NotImplemented`, which the RPC reported as a generic `-32603`.
 
 **Where:**
-- [`node`, crates/arkiv-golemdb/src/convert/query.rs:122](../crates/arkiv-golemdb/src/convert/query.rs#L122)
-- [`store_failure`, crates/arkiv-reth-rpc/src/lib.rs:267](../crates/arkiv-reth-rpc/src/lib.rs#L267)
-- e2e `NOT` test, ignored: `not_queries_over_a_live_node` in
+- [`node`, crates/arkiv-golemdb/src/convert/query.rs:121](../crates/arkiv-golemdb/src/convert/query.rs#L121)
+- e2e `NOT` test: `not_queries_over_a_live_node` in
   [bin/arkiv-reth/tests/e2e.rs](../bin/arkiv-reth/tests/e2e.rs)
-- GolemDB `NOT` test, ignored, with entities that lack the attribute, hold
-  another type or hold it unindexed: `not_matches_every_entity_the_predicate_does_not` in
+- GolemDB `NOT` test, with entities that lack the attribute, hold another
+  type or hold it unindexed: `not_matches_every_entity_the_predicate_does_not` in
   [crates/arkiv-golemdb/tests/query.rs](../crates/arkiv-golemdb/tests/query.rs)
 
 **Tasks:**
-- [ ] Decide how GolemDB answers `NOT`: native support in GolemDB, or
-      complementing against the live-entity set in the adapter.
-- [ ] Implement it.
-- [ ] Until it is supported, return a typed query error instead of `-32603`.
-- [x] Run the query e2e tests on GolemDB. The `NOT` test is ignored until
-      GolemDB answers it.
+- [x] Decide how GolemDB answers `NOT`: native support in GolemDB.
+- [x] Implement it.
+- [x] ~~Until it is supported, return a typed query error instead of `-32603`.~~
+      Not needed: GolemDB supports it.
+- [x] Run the query e2e tests on GolemDB, the `NOT` test included.
 
 **Done when:** `NOT (rank = u256(30))` on a GolemDB-backed node returns the
 full complement, and both `NOT` tests pass.
@@ -200,8 +195,8 @@ it.
 - `cut_operators_name_their_replacement` in [crates/arkiv-query/src/parse/mod.rs](../crates/arkiv-query/src/parse/mod.rs)
 
 **Suggested approach:** with Q3 done, `a != v` can be lowered to
-`a < v OR a > v`. That is exactly the spec's typed value-negation and needs
-no `NOT`, so GolemDB can run it.
+`a < v OR a > v`. That is exactly the spec's typed value-negation, which
+`NOT (a = v)`, the full complement, is not.
 
 **Tasks:**
 - [ ] Decide between an AST variant and desugaring in the parser.
@@ -470,7 +465,7 @@ takes 40 hex digits, and `key` and `bytes32` take 64.
 | `$owner > addr(0x…)` | OK | OK (was `-32002`) | tests | Q3 ✓ |
 | `$key >= key(0x…)` | OK | OK (was `-32002`) | tests | Q3 ✓ |
 | `h < bytes32(0x…)` | OK | OK (was `-32002`) | tests | Q3 ✓ |
-| `NOT (rank = u256(30))`, GolemDB node | complement | `-32603` | code | Q1 |
+| `NOT (rank = u256(30))`, GolemDB node | complement | complement (was `-32603`) | tests | Q1 ✓ |
 | `parent = key(X)` against a `bytes32` `parent` = X, GolemDB node | no match | match | code | Q2 |
 | `typeof(x) = key`, GolemDB node | `key`-typed `x` only | also finds `bytes32`-typed `x` (was `-32603`) | code | Q2 |
 | `$owner = '0x…'` | error (must be tagged) | OK | parser | Q6 |

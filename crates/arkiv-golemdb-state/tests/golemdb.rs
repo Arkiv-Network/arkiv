@@ -37,6 +37,7 @@ fn config_with(pricing: arkiv_golemdb::PricingConfig) -> GolemDbConfig {
             HashAlgorithm::Keccak256,
             limits,
             record_limits,
+            0,
             None,
             pricing,
         ),

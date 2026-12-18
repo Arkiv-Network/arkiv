@@ -14,7 +14,7 @@ use arkiv_interfaces::entity_records;
 use arkiv_interfaces::entity_records::{MAX_RECORD_CELLS, MAX_RECORD_INDEXED_CELLS};
 use arkiv_interfaces::query::Query as ArkivQuery;
 use arkiv_interfaces::query::words::{self, sample};
-use arkiv_interfaces::store::{Filter, Page, Query, Sort, Store, StoreError};
+use arkiv_interfaces::store::{CellChange, Filter, Page, Query, Sort, Store, StoreError};
 use arkiv_rpc_types::method::MAX_PAGE_SIZE;
 use tempfile::TempDir;
 
@@ -36,6 +36,7 @@ fn config() -> GolemDbConfig {
             HashAlgorithm::Keccak256,
             limits,
             record_limits,
+            0,
             None,
             PricingConfig::zero(),
         ),
@@ -98,6 +99,20 @@ fn mixed_team_attribute() -> Vec<Entity> {
         entity_with(3, vec![Attribute::new("level", AttributeValue::Int(7))]),
         entity_with(4, vec![Attribute::new("team", AttributeValue::Int(7))]),
     ]
+}
+
+/// [`mixed_team_attribute`], and entity 5 carrying `team` unindexed: the
+/// entities a negation tells apart.
+fn mixed_team_attribute_and_an_unindexed_one() -> Vec<Entity> {
+    let mut entities = mixed_team_attribute();
+    entities.push(entity_with(
+        5,
+        vec![Attribute::unindexed(
+            "team",
+            AttributeValue::Str("red".into()),
+        )],
+    ));
+    entities
 }
 
 /// The first byte of each matched record's key — the entity numbers, in page
@@ -470,8 +485,8 @@ fn a_between_includes_both_bounds() {
     }
 }
 
-/// The shapes `arkiv_query` sends: bounded to live entities by an AND, and
-/// ORs.
+/// The shapes `arkiv_query` sends: bounded to live entities by an AND, ORs
+/// and NOTs.
 #[test]
 fn a_count_combines_predicates() {
     let dir = TempDir::new().unwrap();
@@ -494,24 +509,21 @@ fn a_count_combines_predicates() {
         Ok(3),
         "an AND of an OR, answered as written"
     );
+    assert_eq!(count("NOT (team = str('red'))"), Ok(1));
+    assert_eq!(
+        count("$expiresAt > u64(500) AND NOT (team = str('red') OR team = str('green'))"),
+        Ok(1),
+        "a NOT after an AND's first child, as arkiv_query bounds one"
+    );
 }
 
 /// `NOT` is the full complement: it matches every entity the predicate does
 /// not, including those without the attribute, with another type there, or
 /// with the attribute unindexed.
 #[test]
-#[ignore = "GolemDB v1.0.0, the version Arkiv pins, has no `NOT`"]
 fn not_matches_every_entity_the_predicate_does_not() {
     let dir = TempDir::new().unwrap();
-    let mut entities = mixed_team_attribute();
-    entities.push(entity_with(
-        5,
-        vec![Attribute::unindexed(
-            "team",
-            AttributeValue::Str("red".into()),
-        )],
-    ));
-    let store = store_with(&dir, &entities);
+    let store = store_with(&dir, &mixed_team_attribute_and_an_unindexed_one());
 
     let text = "NOT (team = str('red'))";
     // 2 is blue, 3 has no `team`, 4 has an `i32` one, 5 has it unindexed.
@@ -522,6 +534,114 @@ fn not_matches_every_entity_the_predicate_does_not() {
             .map(|count| count.into_value()),
         Ok(4)
     );
+}
+
+/// `NOT exists(attr)` matches the entities without `attr` indexed, those
+/// carrying it unindexed included: `exists` sees indexed attributes only.
+/// `NOT typeof(attr) = type` also matches those carrying it as another type.
+#[test]
+fn not_negates_presence_and_type_tests() {
+    let dir = TempDir::new().unwrap();
+    let store = store_with(&dir, &mixed_team_attribute_and_an_unindexed_one());
+
+    // 3 has no `team`, 5 has it unindexed.
+    assert_eq!(matched(&store, filter("NOT exists(team)")), [3, 5]);
+    // 4 has it as an `i32`.
+    assert_eq!(matched(&store, filter("NOT typeof(team) = str")), [3, 4, 5]);
+    assert_eq!(
+        matched(&store, filter("NOT typeof(team) = i32")),
+        [1, 2, 3, 5]
+    );
+}
+
+/// `NOT` over a range, a `BETWEEN` and the system attributes is the
+/// complement of each, the entities without the attribute included. A
+/// predicate every entity matches leaves the complement empty.
+#[test]
+fn not_negates_ranges_and_system_attributes() {
+    let ranked = |n, rank| entity_with(n, vec![Attribute::new("rank", AttributeValue::U64(rank))]);
+    let dir = TempDir::new().unwrap();
+    let store = store_with(
+        &dir,
+        &[
+            ranked(1, 10),
+            ranked(2, 20),
+            // Expires after the rest.
+            Entity {
+                expires_at: 2_000,
+                ..ranked(3, 30)
+            },
+            ranked(4, 40),
+            ranked(5, 50),
+            // No rank.
+            entity(6, "red"),
+        ],
+    );
+    let not = |text: &str| matched(&store, filter(&format!("NOT ({text})")));
+
+    assert_eq!(not("rank > u64(30)"), [1, 2, 3, 6]);
+    assert_eq!(not("rank BETWEEN u64(20) AND u64(40)"), [1, 5, 6]);
+    // Each owner is `[n; 20]`.
+    assert_eq!(
+        not(&format!("$owner = addr(0x{})", "02".repeat(20))),
+        [1, 3, 4, 5, 6]
+    );
+    assert_eq!(not("$expiresAt > u64(1500)"), [1, 2, 4, 5, 6]);
+    assert!(
+        not("$expiresAt > u64(0)").is_empty(),
+        "every entity matches, so none is in the complement"
+    );
+}
+
+/// `NOT` follows the records as they change. A patch that moves a record out
+/// of the predicate's matches puts it in the complement, whether it changes
+/// the value or removes the attribute, and a deleted record leaves it.
+#[test]
+fn not_follows_patches_and_deletes() {
+    let dir = TempDir::new().unwrap();
+    let store = store_with(
+        &dir,
+        &[
+            entity(1, "red"),
+            entity(2, "red"),
+            entity(3, "red"),
+            entity(4, "blue"),
+        ],
+    );
+    let text = "NOT (team = str('red'))";
+    assert_eq!(matched(&store, filter(text)), [4]);
+
+    let key = |n: u8| entity_records::record_key([n; 32]).unwrap();
+    let (team, blue) = entity_records::to_cells(&entity(1, "blue"))
+        .unwrap()
+        .into_iter()
+        .find(|(name, _)| name == "team")
+        .expect("the team cell");
+    let branch = store.begin(None).unwrap();
+    store
+        .patch(
+            branch,
+            key(1),
+            None,
+            vec![(team.clone(), CellChange::Set(blue))],
+            None,
+        )
+        .unwrap();
+    store
+        .patch(branch, key(2), None, vec![(team, CellChange::Remove)], None)
+        .unwrap();
+    store.delete(branch, key(4), None, None).unwrap();
+    store.commit(branch).unwrap();
+
+    // 1 is blue now, 2 has no `team` any more, and 4 is gone.
+    assert_eq!(matched(&store, filter(text)), [1, 2]);
+    assert_eq!(
+        store
+            .count(None, &filter(text), None)
+            .map(|count| count.into_value()),
+        Ok(2)
+    );
+    assert_eq!(matched(&store, filter("team = str('red')")), [3]);
 }
 
 /// `*` is every entity, which GolemDB answers as the records carrying `$key`:
@@ -624,6 +744,68 @@ fn order_by_sorts_by_one_attribute_read_as_one_type() {
         sorted_page(&store, &red("$owner DESC"), 0, 10),
         [6, 5, 4, 3, 2, 1]
     );
+}
+
+/// A `NOT` sorts and pages like any filter. Its complement holds entities
+/// without the sort attribute, which sort below every value: first ascending,
+/// last descending. Pages partition the sorted matches, and the total is the
+/// whole complement whatever the page.
+#[test]
+fn not_sorts_and_pages_like_any_filter() {
+    let ranked = |n, rank: AttributeValue, team: &str| {
+        entity_with(
+            n,
+            vec![
+                Attribute::new("rank", rank),
+                Attribute::new("team", AttributeValue::Str(team.into())),
+            ],
+        )
+    };
+    let dir = TempDir::new().unwrap();
+    let store = store_with(
+        &dir,
+        &[
+            ranked(1, AttributeValue::U64(20), "red"),
+            ranked(2, AttributeValue::U64(10), "green"),
+            // No rank, and a rank that is not a `u64`.
+            entity(3, "green"),
+            ranked(4, AttributeValue::U64(40), "red"),
+            ranked(5, AttributeValue::U64(30), "green"),
+            ranked(6, AttributeValue::Int(5), "green"),
+        ],
+    );
+    let not_red = |order: &str| format!("NOT (team = str('red')) ORDER BY {order}");
+
+    assert_eq!(
+        sorted_page(&store, &not_red("rank:u64"), 0, 10),
+        [3, 6, 2, 5]
+    );
+    assert_eq!(
+        sorted_page(&store, &not_red("rank:u64 DESC"), 0, 10),
+        [5, 2, 3, 6]
+    );
+    for (offset, page) in [(0, vec![5, 2]), (2, vec![3, 6]), (4, vec![])] {
+        assert_eq!(
+            sorted_page(&store, &not_red("rank:u64 DESC"), offset, 2),
+            page,
+            "page at {offset}"
+        );
+    }
+    let total = |offset| {
+        let query = Query {
+            filter: filter("NOT (team = str('red'))"),
+            page: Page { offset, limit: 2 },
+            total_matched: true,
+            ..Query::default()
+        };
+        store
+            .query(None, &query, None)
+            .expect("GolemDB pages a NOT")
+            .into_value()
+            .total_matched
+    };
+    assert_eq!(total(0), Some(4));
+    assert_eq!(total(2), Some(4));
 }
 
 /// No attribute name is reserved, from the parser to GolemDB's indexes.
