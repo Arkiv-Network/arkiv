@@ -92,7 +92,6 @@ pub fn run_part_one<S: StoreExt>(store_generator: &dyn Fn() -> S) {
     commits_are_resolvable_by_their_committag(store_generator);
     a_commits_tag_is_readable_from_the_commit(store_generator);
     an_untagged_commit_has_no_tag(store_generator);
-    retention_window_always_covers_HEAD(store_generator);
 
     // Segments: specified upstream, and `NotImplemented` by default in the trait.
     appending_before_seal_is_refused(store_generator);
@@ -2354,24 +2353,6 @@ fn batch_ops_and_individual_ops_are_indistinguishable<S: StoreExt>(
         .collect();
 
     assert_eq!(together, separately);
-}
-
-/// The retention window always includes the head, and is well-ordered.
-#[allow(non_snake_case)]
-fn retention_window_always_covers_HEAD<S: StoreExt>(store_generator: &dyn Fn() -> S) {
-    let mut store = store_generator();
-    let branch = store.begin(None).unwrap();
-    create_record(
-        &mut store,
-        branch,
-        record_key(1),
-        &[("n", u64_attribute(1))],
-    );
-    let committed = store.commit(branch).unwrap();
-
-    let (oldest, newest) = store.retention();
-    assert_eq!(newest, committed);
-    assert!(oldest <= newest);
 }
 
 // ---------------------------------------------------------------------------

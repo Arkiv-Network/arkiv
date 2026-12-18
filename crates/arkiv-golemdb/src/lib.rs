@@ -17,7 +17,8 @@
 //!
 //! `head` panics if it cannot read the head. A full disk or database, and any
 //! other I/O failure, is `Internal`, which callers must treat as fatal. A stale
-//! branch or commit is `HandleInvalid`.
+//! branch or commit is `HandleInvalid`, and a commit older than the history
+//! GolemDB keeps is `Pruned`.
 
 mod convert;
 mod reader_slots;
@@ -114,12 +115,6 @@ impl GolemDbConfig {
 #[derive(Clone)]
 pub struct GolemDbStore {
     database: golemdb::Database,
-    /// The history window it was opened with; `None` keeps every commit.
-    pruning: Option<PruningConfig>,
-    /// The oldest commit a record read at when it opened. History can begin
-    /// later than the window says, after pruning under an earlier, shorter
-    /// one, and GolemDB does not report where it begins.
-    history_floor: CommitId,
     // Immutable segments need a temporary directory even with MemoryStore.
     // Drop it after the database and only after the last clone is gone.
     _memory_directory: Option<Arc<tempfile::TempDir>>,
@@ -161,11 +156,8 @@ impl GolemDbStore {
             open = open.with_pruning(pruning);
         }
         let store = ReaderSlots::new(MdbxStore::open(directory)?, reader_slots);
-        let database = golemdb::Database::from_store(store, &open)?;
         Ok(Self {
-            history_floor: oldest_readable(&database)?,
-            database,
-            pruning,
+            database: golemdb::Database::from_store(store, &open)?,
             _memory_directory: None,
         })
     }
@@ -177,11 +169,8 @@ impl GolemDbStore {
         let config = config
             .open_config()?
             .with_immutable_data_directory(directory.path());
-        let database = golemdb::Database::from_store(golemdb_storage::MemoryStore::new(), &config)?;
         Ok(Self {
-            history_floor: oldest_readable(&database)?,
-            database,
-            pruning: None,
+            database: golemdb::Database::from_store(golemdb_storage::MemoryStore::new(), &config)?,
             _memory_directory: Some(directory),
         })
     }
@@ -630,16 +619,6 @@ impl StoreExt for GolemDbStore {
             .ok_or(StoreError::NotFound)
     }
 
-    /// From the oldest commit GolemDB keeps to the head: the window behind the
-    /// head, or the history it began with, whichever starts later.
-    fn retention(&self) -> (CommitId, CommitId) {
-        let head = self.head();
-        let window = self
-            .pruning
-            .map_or(0, |pruning| head.0.saturating_sub(pruning.window()));
-        (CommitId(window.max(self.history_floor.0)), head)
-    }
-
     fn get_many(
         &self,
         _target: ReadTarget,
@@ -649,42 +628,6 @@ impl StoreExt for GolemDbStore {
     ) -> Result<Metered<Vec<Option<Record>>>, StoreError> {
         Err(StoreError::NotImplemented)
     }
-}
-
-/// The oldest commit `database` reads a record at.
-///
-/// GolemDB checks a read's commit against its history before anything else,
-/// so a read of any key fails with `CommitOutsideHistory` before the oldest
-/// commit and is answered from it to the head: a bisection finds it.
-fn oldest_readable(database: &golemdb::Database) -> Result<CommitId, OpenError> {
-    let internal = |error: ApiError| OpenError::Internal {
-        source: Box::new(error),
-    };
-    let readable = |commit: u64| {
-        let probe =
-            golemdb::RecordOp::get(record_key(RecordKey([0; 32])), golemdb::Budget::Unlimited);
-        let target = golemdb::ReadTarget::Commit(golemdb_commit(CommitId(commit)));
-        match database.get(target, probe).result {
-            Err(ApiError::CommitOutsideHistory { .. }) => Ok(false),
-            Err(error @ (ApiError::InvalidHistoryMetadata { .. } | ApiError::Internal { .. })) => {
-                Err(internal(error))
-            }
-            // Found, missing or refused for its key: the commit was read.
-            _ => Ok(true),
-        }
-    };
-    let head = database.head().map_err(internal)?.get();
-    // Every commit below `low` is refused, and `high` is answered.
-    let (mut low, mut high) = (0, head);
-    while low < high {
-        let middle = low + (high - low) / 2;
-        if readable(middle)? {
-            high = middle;
-        } else {
-            low = middle + 1;
-        }
-    }
-    Ok(CommitId(low))
 }
 
 #[cfg(test)]

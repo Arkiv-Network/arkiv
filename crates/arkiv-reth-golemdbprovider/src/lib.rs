@@ -375,7 +375,7 @@ impl<N: ProviderNodeTypes> BlockHashReader for ArkivProvider<N> {
     /// From the `blocks` segment by ordinal, falling back to reth.
     ///
     /// This is the keystone of the height side of the tier: `header_by_number`,
-    /// `sealed_header`, `block_hash_of` and `commit_of_number` all ask it for
+    /// `sealed_header`, `block_hash_of` and `numbered_block_state` all ask it for
     /// the hash they then look a block up by, so they follow it across without
     /// changing.
     ///
@@ -1037,35 +1037,32 @@ impl<N: ProviderNodeTypes> ChainSpecProvider for ArkivProvider<N> {
 
 impl<N: ProviderNodeTypes> ArkivProvider<N> {
     /// A state provider whose accounts come from the store at `commit`.
-    fn state_provider(&self, commit: CommitId) -> ArkivStateProvider {
-        ArkivStateProvider::new(
-            self.store.clone(),
-            GolemAccounts::new(self.store.clone(), commit),
-            Arc::clone(&self.blocks_base),
-        )
-    }
-
-    /// One block's state: accounts as the store held them at `commit`.
-    fn with_accounts(&self, commit: CommitId) -> ProviderResult<StateProviderBox> {
-        Ok(Box::new(self.state_provider(commit)))
-    }
-
     /// The latest state, which is at `commit` now. If a block is committed
     /// before an account read, the read moves to the new commit.
     fn latest_state(&self, commit: CommitId) -> ProviderResult<StateProviderBox> {
-        Ok(Box::new(self.state_provider(commit).following_head()))
+        Ok(Box::new(ArkivStateProvider::latest(
+            self.store.clone(),
+            GolemAccounts::new(self.store.clone(), commit),
+            Arc::clone(&self.blocks_base),
+        )))
     }
 
-    /// A state view at `commit`, which [`commit_of`](Self::commit_of) has
-    /// already found in the store's retention window.
+    /// One block's state: accounts as the store held them at the commit
+    /// [`commit_of`](Self::commit_of) finds for `hash`.
     ///
     /// The store answers it, not reth: with our own persistence service the
     /// chain is never written to reth's database, and once a block has been
     /// acknowledged as durable the engine drops it from memory too -- so
     /// reth's `state_by_block_hash` finds it in neither place and reports
     /// `StateForHashNotFound` for a block the store holds perfectly well.
-    fn state_at_commit(&self, commit: CommitId) -> ProviderResult<StateProviderBox> {
-        self.with_accounts(commit)
+    fn block_state(&self, hash: BlockHash) -> ProviderResult<StateProviderBox> {
+        let commit = self.commit_of(hash)?;
+        Ok(Box::new(ArkivStateProvider::at_block(
+            self.store.clone(),
+            GolemAccounts::new(self.store.clone(), commit),
+            hash,
+            Arc::clone(&self.blocks_base),
+        )))
     }
 
     /// The commit a block hash names, through the commit's host tag.
@@ -1075,24 +1072,18 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
     /// never adopted, and answering "every account is absent" would be a
     /// confident lie about a block we simply cannot see.
     ///
-    /// A commit the store has a tag for but no longer holds the state of is
-    /// refused the same way, so a provider only ever reads at the commit it
-    /// speaks for: a wrong balance is indistinguishable from a right one.
+    /// GolemDB drops a block's tag with its state, so the commit found is one
+    /// it still keeps. If it stops keeping it before a read, the read is
+    /// refused the same way: see [`ArkivStateProvider::at_block`].
     fn commit_of(&self, hash: BlockHash) -> ProviderResult<CommitId> {
-        let commit = self
-            .store
+        self.store
             .commit_by_tag(hash.0)
             .map_err(|e| {
                 ProviderError::other(std::io::Error::other(format!(
                     "golemdb commit_by_tag: {e:?}"
                 )))
             })?
-            .map_or_else(|| self.unadopted(hash), Ok)?;
-        let (oldest, _) = self.store.retention();
-        if commit < oldest {
-            return Err(ProviderError::StateForHashNotFound(hash));
-        }
-        Ok(commit)
+            .map_or_else(|| self.unadopted(hash), Ok)
     }
 
     /// The commit to serve for a block the store has not tagged.
@@ -1140,13 +1131,13 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
         Err(ProviderError::StateForHashNotFound(hash))
     }
 
-    /// The commit a block number names: reth's hash for that number, then the
+    /// One block's state by number: reth's hash for that number, then the
     /// tag. Never `commit = number + anything` — see [`state`](crate::state).
-    fn commit_of_number(&self, number: BlockNumber) -> ProviderResult<CommitId> {
+    fn numbered_block_state(&self, number: BlockNumber) -> ProviderResult<StateProviderBox> {
         let hash = self
             .block_hash(number)?
             .ok_or(ProviderError::HeaderNotFound(number.into()))?;
-        self.commit_of(hash)
+        self.block_state(hash)
     }
 
     /// The stored block a hash names, from the `blocks` segment.
@@ -1623,7 +1614,7 @@ impl<N: ProviderNodeTypes> StateProviderFactory for ArkivProvider<N> {
         number_or_tag: BlockNumberOrTag,
     ) -> ProviderResult<StateProviderBox> {
         match number_or_tag {
-            BlockNumberOrTag::Number(number) => self.with_accounts(self.commit_of_number(number)?),
+            BlockNumberOrTag::Number(number) => self.numbered_block_state(number),
             // Every other tag resolves to a block the node considers current.
             // Arkiv commits only blocks it will not reorg, so latest, safe and
             // finalized are all reth's head, once committed.
@@ -1635,17 +1626,17 @@ impl<N: ProviderNodeTypes> StateProviderFactory for ArkivProvider<N> {
         &self,
         block_number: BlockNumber,
     ) -> ProviderResult<StateProviderBox> {
-        self.state_at_commit(self.commit_of_number(block_number)?)
+        self.numbered_block_state(block_number)
     }
 
     fn history_by_block_hash(&self, block_hash: BlockHash) -> ProviderResult<StateProviderBox> {
-        self.state_at_commit(self.commit_of(block_hash)?)
+        self.block_state(block_hash)
     }
 
     fn state_by_block_hash(&self, hash: BlockHash) -> ProviderResult<StateProviderBox> {
         // reth's head, which reth resolves `latest` to before it gets here,
         // waits for its commit in `commit_of`.
-        self.state_at_commit(self.commit_of(hash)?)
+        self.block_state(hash)
     }
 
     fn pending(&self) -> ProviderResult<StateProviderBox> {
@@ -2038,9 +2029,10 @@ impl<N: ProviderNodeTypes<Primitives = reth_ethereum::EthPrimitives>> EngineProv
         overlay
             .set_evm_state(Arc::new(move |parent| {
                 let commit = commit_of_tag(&evm_store, &evm_seals, &evm_canonical, parent)?;
-                let provider = ArkivStateProvider::new(
+                let provider = ArkivStateProvider::at_block(
                     evm_store.clone(),
                     GolemAccounts::new(evm_store.clone(), commit),
+                    parent,
                     Arc::clone(&evm_base),
                 );
                 Ok(Box::new(provider.into_evm_state_provider()))

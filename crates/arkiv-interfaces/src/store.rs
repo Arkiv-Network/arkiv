@@ -514,7 +514,8 @@ pub enum CellChange {
 pub enum ReadTarget {
     /// Reads through the branch's diff stack, then its origin.
     Branch(BranchId),
-    /// A historical point read, within the retention window.
+    /// A historical point read, within the retention window: one before it
+    /// is [`StoreError::Pruned`].
     Commit(CommitId),
 }
 
@@ -762,7 +763,9 @@ pub enum StoreError {
     OutOfBudget {
         spent: CostUnits,
     },
-    /// A consumed or unknown [`BranchId`].
+    /// A consumed or unknown [`BranchId`], or a commit a read cannot target:
+    /// one after head, or, in a store that queries at its head only, a query
+    /// at any other.
     HandleInvalid,
     /// An optimistic-concurrency guard failed, or `commit`'s origin is no
     /// longer head, or `merge`'s parent moved.
@@ -774,11 +777,12 @@ pub enum StoreError {
     Conflict,
     /// No pricing model was explicitly configured for this store.
     PricingUnavailable,
-    /// The row was committed, but it is older than the store keeps.
+    /// The row or state was committed, but it is older than the store keeps.
     ///
-    /// A store that prunes its history answers this for a segment row read by
-    /// ordinal, or a commit's rows, from before its retention window. A row
-    /// read by key answers `None` instead: the name is no longer bound.
+    /// A store that prunes its history answers this for a read at a commit
+    /// before its retention window, and for a segment row read by ordinal, or
+    /// a commit's rows, from before it. A row read by key answers `None`
+    /// instead: the name is no longer bound.
     Pruned,
     Internal,
 }
@@ -1127,8 +1131,8 @@ pub trait StoreExt: Store {
     /// **\[ext R1\]** Resolve a tag back to its commit.
     ///
     /// A store may keep tags longer than state, as it keeps a commit's segment
-    /// rows. A host that reads state at the commit checks
-    /// [`retention`](Self::retention) first.
+    /// rows. A read at a commit whose state is gone is [`StoreError::Pruned`],
+    /// so a host learns that a block is no longer kept from the read itself.
     fn commit_by_tag(&self, tag: [u8; 32]) -> Result<Option<CommitId>, StoreError>;
 
     /// **\[ext R1\]** The tag a commit was committed under, if it had one. Like
@@ -1168,14 +1172,6 @@ pub trait StoreExt: Store {
     /// there is otherwise no way to ask what commit `c` hashed to. Needed to
     /// validate a peer's block and to re-derive a historical root.
     fn commit_hash(&self, commit: CommitId) -> Result<[u8; 32], StoreError>;
-
-    /// **\[ext\]** The retention window, oldest first: the commits whose state
-    /// can still be read.
-    ///
-    /// A host must choose between a latest-state and a historical-state
-    /// provider per request; without this it discovers unavailability by
-    /// failing a read.
-    fn retention(&self) -> (CommitId, CommitId);
 
     /// **\[ext\]** Batched point read. reth's prewarm and parallel-execution
     /// paths issue many point reads per block; this is the cheapest
@@ -1373,10 +1369,6 @@ impl<T: StoreExt + ?Sized> StoreExt for alloc::sync::Arc<T> {
 
     fn commit_hash(&self, commit: CommitId) -> Result<[u8; 32], StoreError> {
         (**self).commit_hash(commit)
-    }
-
-    fn retention(&self) -> (CommitId, CommitId) {
-        (**self).retention()
     }
 
     fn get_many(

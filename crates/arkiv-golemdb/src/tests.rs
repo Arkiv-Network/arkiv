@@ -397,8 +397,8 @@ fn a_stale_branch_is_dead() {
 }
 
 /// A branch starts at the head only. A read at an older commit is answered
-/// while the history window holds it; one outside the window, or past the
-/// head, is as stale as a branch over an older commit.
+/// while the history window holds it, and `Pruned` outside it. One past the
+/// head is as stale as a branch over an older commit.
 #[test]
 fn no_branch_over_an_older_commit_nor_a_read_outside_history() {
     let dir = TempDir::new().unwrap();
@@ -419,39 +419,36 @@ fn no_branch_over_an_older_commit_nor_a_read_outside_history() {
     assert!(read(&store, ReadTarget::Commit(second), 2).is_ok());
     assert_eq!(
         read(&store, ReadTarget::Commit(first), 1).map(|_| ()),
-        Err(StoreError::HandleInvalid)
+        Err(StoreError::Pruned)
     );
 }
 
-/// Retention is the commits a record reads at: every one in an archive, the
-/// window behind the head in a store that prunes, and once pruning has swept,
-/// never more than the history left, even reopened as an archive.
+/// History pruned under a window stays gone when the store reopens as an
+/// archive: a read before it is `Pruned` and its commits' tags are unbound,
+/// while the commits the window kept still read and resolve.
 #[test]
-fn retention_is_the_history_a_record_reads_at() {
+fn pruned_history_stays_gone_reopened_as_an_archive() {
     let dir = TempDir::new().unwrap();
-    let store = open(&dir);
-    let first = commit_record(&store, 1);
-    let head = commit_record(&store, 2);
-    assert_eq!(store.retention(), (CommitId(0), head));
-    drop(store);
-
-    // GolemDB sweeps a due commit at the latest 50 commits on.
     let store = open_with_window(&dir, 1);
-    for n in 3..60 {
-        commit_record(&store, n);
+    let commit = |n: u8| store.commit_tagged(stage(&store, n), [n; 32]).unwrap();
+    let first = commit(1);
+    // GolemDB sweeps a due commit at the latest 50 commits on.
+    for n in 2..60 {
+        commit(n);
     }
-    let head = commit_record(&store, 60);
-    assert_eq!(store.retention(), (CommitId(head.0 - 1), head));
+    let kept = commit(60);
     drop(store);
 
     let store = open(&dir);
-    let (oldest, _) = store.retention();
-    assert!(oldest > first, "pruned history stays gone: {oldest:?}");
-    assert!(read(&store, ReadTarget::Commit(oldest), 1).is_ok());
     assert_eq!(
-        read(&store, ReadTarget::Commit(CommitId(oldest.0 - 1)), 1).map(|_| ()),
-        Err(StoreError::HandleInvalid)
+        read(&store, ReadTarget::Commit(first), 1).map(|_| ()),
+        Err(StoreError::Pruned)
     );
+    assert_eq!(store.commit_by_tag([1; 32]), Ok(None));
+    assert_eq!(store.tag_of(first), Err(StoreError::Pruned));
+
+    assert!(read(&store, ReadTarget::Commit(kept), 60).is_ok());
+    assert_eq!(store.commit_by_tag([60; 32]), Ok(Some(kept)));
 }
 
 #[test]
@@ -964,8 +961,6 @@ fn a_failed_commit_leaves_no_tag_row() {
             options,
         )
         .unwrap(),
-        pruning: None,
-        history_floor: CommitId(0),
     };
     let branch = store.begin(None).unwrap();
     for n in 0..10 {

@@ -40,9 +40,8 @@ pub(crate) fn store_error(error: ApiError) -> StoreError {
         | ApiError::Sealed
         | ApiError::CommitUnavailable { .. }
         | ApiError::CommitInFuture { .. }
-        | ApiError::CommitOutsideHistory { .. }
         | ApiError::NoFrameToRollback => StoreError::HandleInvalid,
-        ApiError::Pruned => StoreError::Pruned,
+        ApiError::CommitOutsideHistory { .. } | ApiError::Pruned => StoreError::Pruned,
         ApiError::StoreFull
         | ApiError::InvalidHistoryMetadata { .. }
         | ApiError::Internal { .. } => StoreError::Internal,
