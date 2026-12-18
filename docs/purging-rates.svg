@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1150" height="795" viewBox="0 0 1150 795" font-family="DejaVu Sans, Liberation Sans, Arial, sans-serif">
+<rect width="1150" height="795" fill="#ffffff"/>
+<text x="40" y="48" font-size="22" font-weight="700" fill="#191919">How fast each purge strategy clears a backlog of expired entities</text>
+<text x="40" y="76" font-size="14" fill="#666666">Measured on a producer and a follower node with a 60M gas limit. A wave of small entities expires in one block;</text>
+<text x="40" y="96" font-size="14" fill="#666666">each bar is the rate while they were waiting, and each time is a backlog divided by that rate, at 2 s blocks.</text>
+<rect x="40" y="112" width="12" height="12" rx="2" fill="#257de0"/>
+<text x="58" y="123" font-size="13" fill="#666666">Proposed: 20% of the gas limit plus the compute gas the transactions leave unused</text>
+<rect x="640" y="112" width="12" height="12" rx="2" fill="#f47230"/>
+<text x="658" y="123" font-size="13" fill="#666666">Alternatives: the same rate at every load</text>
+<text x="330" y="170" font-size="13" font-weight="600" fill="#191919">Entities removed per block</text>
+<text x="790" y="148" font-size="13" font-weight="600" fill="#191919">Time to clear a backlog of<tspan dx="10" font-size="11.5" font-weight="400" fill="#666666">bold = run on nodes</tspan></text>
+<line x1="790" y1="180" x2="1125" y2="180" stroke="#c2c2c2" stroke-width="1"/>
+<text x="860" y="170" font-size="13" font-weight="600" fill="#191919" text-anchor="end">30,000</text>
+<text x="950" y="170" font-size="13" font-weight="600" fill="#191919" text-anchor="end">100,000</text>
+<text x="1040" y="170" font-size="13" font-weight="600" fill="#191919" text-anchor="end">1 million</text>
+<text x="1125" y="170" font-size="13" font-weight="600" fill="#191919" text-anchor="end">10 million</text>
+<line x1="330.0" y1="184" x2="330.0" y2="595.0" stroke="#c2c2c2" stroke-width="1"/>
+<text x="330.0" y="615.0" font-size="12" fill="#666666" text-anchor="middle">0</text>
+<line x1="456.7" y1="184" x2="456.7" y2="595.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="456.7" y="615.0" font-size="12" fill="#666666" text-anchor="middle">500</text>
+<line x1="583.3" y1="184" x2="583.3" y2="595.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="583.3" y="615.0" font-size="12" fill="#666666" text-anchor="middle">1,000</text>
+<line x1="710.0" y1="184" x2="710.0" y2="595.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="710.0" y="615.0" font-size="12" fill="#666666" text-anchor="middle">1,500</text>
+<rect x="514.9" y="184" width="48.1" height="417.0" fill="#666666" fill-opacity="0.13"/>
+<text x="514.9" y="641.0" font-size="12" fill="#191919">730 to 920: the most that users can create in one full block</text>
+<text x="514.9" y="657.0" font-size="11.5" fill="#666666">(entities that live long, to entities that live 10 blocks)</text>
+<text x="40" y="214.0" font-size="14" font-weight="600" fill="#191919">Today's purge transaction</text>
+<text x="40" y="232.0" font-size="11.5" fill="#666666">names 10 entities a block</text>
+<path d="M330,205.0 h1.3 a1.26666666666668,1.26666666666668 0 0 1 1.26666666666668,1.26666666666668 v13.46666666666664 a1.26666666666668,1.26666666666668 0 0 1 -1.26666666666668,1.26666666666668 h-1.3 z" fill="#f47230"/>
+<text x="340.5" y="218.0" font-size="14" font-weight="700" fill="#191919" stroke="#ffffff" stroke-width="5" stroke-linejoin="round" paint-order="stroke">10</text>
+<text x="860" y="218.0" font-size="14" font-weight="400" fill="#666666" text-anchor="end">1.7 h</text>
+<text x="950" y="218.0" font-size="14" font-weight="400" fill="#666666" text-anchor="end">5.6 h</text>
+<text x="1040" y="218.0" font-size="14" font-weight="400" fill="#666666" text-anchor="end">2.3 days</text>
+<text x="1125" y="218.0" font-size="14" font-weight="400" fill="#666666" text-anchor="end">23 days</text>
+<text x="40" y="268.0" font-size="14" font-weight="600" fill="#191919">Fixed 20% of the gas limit</text>
+<text x="40" y="286.0" font-size="11.5" fill="#666666">users keep their space; block work up to 120%</text>
+<path d="M330,259.0 h55.8 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-55.8 z" fill="#f47230"/>
+<text x="397.8" y="272.0" font-size="14" font-weight="700" fill="#191919" stroke="#ffffff" stroke-width="5" stroke-linejoin="round" paint-order="stroke">236</text>
+<text x="860" y="272.0" font-size="14" font-weight="700" fill="#191919" text-anchor="end">4.3 min</text>
+<text x="950" y="272.0" font-size="14" font-weight="700" fill="#191919" text-anchor="end">14 min</text>
+<text x="1040" y="272.0" font-size="14" font-weight="400" fill="#666666" text-anchor="end">2.4 h</text>
+<text x="1125" y="272.0" font-size="14" font-weight="400" fill="#666666" text-anchor="end">24 h</text>
+<text x="40" y="322.0" font-size="14" font-weight="600" fill="#191919">Fixed 60% of the gas limit</text>
+<text x="40" y="340.0" font-size="11.5" fill="#666666">users keep their space; block work up to 160%</text>
+<path d="M330,313.0 h175.9 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-175.9 z" fill="#f47230"/>
+<text x="517.9" y="326.0" font-size="14" font-weight="700" fill="#191919" stroke="#ffffff" stroke-width="5" stroke-linejoin="round" paint-order="stroke">710</text>
+<text x="860" y="326.0" font-size="14" font-weight="700" fill="#191919" text-anchor="end">1.4 min</text>
+<text x="950" y="326.0" font-size="14" font-weight="700" fill="#191919" text-anchor="end">4.7 min</text>
+<text x="1040" y="326.0" font-size="14" font-weight="400" fill="#666666" text-anchor="end">47 min</text>
+<text x="1125" y="326.0" font-size="14" font-weight="400" fill="#666666" text-anchor="end">7.8 h</text>
+<text x="40" y="376.0" font-size="14" font-weight="600" fill="#191919">Up to 80%, taken from users (Pawel's)</text>
+<text x="40" y="394.0" font-size="11.5" fill="#666666">leaves users 20% of the block during a backlog</text>
+<path d="M330,367.0 h235.9 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-235.9 z" fill="#f47230"/>
+<text x="577.9" y="380.0" font-size="14" font-weight="700" fill="#191919" stroke="#ffffff" stroke-width="5" stroke-linejoin="round" paint-order="stroke">947</text>
+<text x="860" y="380.0" font-size="14" font-weight="700" fill="#191919" text-anchor="end">1.1 min</text>
+<text x="950" y="380.0" font-size="14" font-weight="700" fill="#191919" text-anchor="end">3.5 min</text>
+<text x="1040" y="380.0" font-size="14" font-weight="700" fill="#191919" text-anchor="end">35 min</text>
+<text x="1125" y="380.0" font-size="14" font-weight="400" fill="#666666" text-anchor="end">5.9 h</text>
+<text x="40" y="457.0" font-size="14" font-weight="600" fill="#191919">Proposed, blocks empty</text>
+<text x="40" y="475.0" font-size="11.5" fill="#666666">users keep their space; block work up to 120%</text>
+<path d="M330,448.0 h356.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-356.0 z" fill="#257de0"/>
+<text x="698.0" y="461.0" font-size="14" font-weight="700" fill="#191919" stroke="#ffffff" stroke-width="5" stroke-linejoin="round" paint-order="stroke">1,421</text>
+<text x="860" y="461.0" font-size="14" font-weight="700" fill="#191919" text-anchor="end">44 s</text>
+<text x="950" y="461.0" font-size="14" font-weight="700" fill="#191919" text-anchor="end">2.4 min</text>
+<text x="1040" y="461.0" font-size="14" font-weight="700" fill="#191919" text-anchor="end">23 min</text>
+<text x="1125" y="461.0" font-size="14" font-weight="400" fill="#666666" text-anchor="end">3.9 h</text>
+<text x="40" y="511.0" font-size="14" font-weight="600" fill="#191919">Proposed, blocks half full</text>
+<text x="40" y="529.0" font-size="11.5" fill="#666666">users keep their space; block work up to 120%</text>
+<path d="M330,502.0 h238.9 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-238.9 z" fill="#257de0"/>
+<text x="580.9" y="515.0" font-size="14" font-weight="700" fill="#191919" stroke="#ffffff" stroke-width="5" stroke-linejoin="round" paint-order="stroke">959</text>
+<text x="860" y="515.0" font-size="14" font-weight="700" fill="#191919" text-anchor="end">1.1 min</text>
+<text x="950" y="515.0" font-size="14" font-weight="400" fill="#666666" text-anchor="end">3.5 min</text>
+<text x="1040" y="515.0" font-size="14" font-weight="400" fill="#666666" text-anchor="end">35 min</text>
+<text x="1125" y="515.0" font-size="14" font-weight="400" fill="#666666" text-anchor="end">5.8 h</text>
+<text x="40" y="565.0" font-size="14" font-weight="600" fill="#191919">Proposed, blocks full</text>
+<text x="40" y="583.0" font-size="11.5" fill="#666666">users keep their space; 20% is its minimum</text>
+<path d="M330,556.0 h118.9 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-118.9 z" fill="#257de0"/>
+<text x="460.9" y="569.0" font-size="14" font-weight="700" fill="#191919" stroke="#ffffff" stroke-width="5" stroke-linejoin="round" paint-order="stroke">485</text>
+<text x="860" y="569.0" font-size="14" font-weight="700" fill="#191919" text-anchor="end">2.1 min</text>
+<text x="950" y="569.0" font-size="14" font-weight="400" fill="#666666" text-anchor="end">6.9 min</text>
+<text x="1040" y="569.0" font-size="14" font-weight="400" fill="#666666" text-anchor="end">1.1 h</text>
+<text x="1125" y="569.0" font-size="14" font-weight="400" fill="#666666" text-anchor="end">11 h</text>
+<text x="40" y="687.0" font-size="11.5" fill="#666666">Each case was run once, with both nodes on one machine; the two nodes agreed on every block. The times assume that nothing else expires meanwhile.</text>
+<text x="40" y="704.0" font-size="11.5" fill="#666666">Times in bold were run on the nodes and matched the calculation within 2 blocks; the others are calculated. Today's purge transaction was not left to finish.</text>
+<text x="40" y="721.0" font-size="11.5" fill="#666666">With full blocks the proposed design removed 485 because a fifth of the users' gas was storage gas, which is not work in the block. With full blocks of short-lived</text>
+<text x="40" y="738.0" font-size="11.5" fill="#666666">entities, which pay almost none, it removed 242: its 20% minimum. Rates are for the cheapest entity: larger ones lower every bar. Pawel's design is run with a cursor.</text>
+<text x="40" y="755.0" font-size="11.5" fill="#666666">Finding the next entities slows as more of them expire in the same block: 0.01 s of each block at 30,000 and up to 0.33 s at 1 million, whichever the strategy.</text>
+<text x="40" y="772.0" font-size="11.5" fill="#666666">At 10 million in one block it would take longer than a 2 s block, so that column holds for a backlog spread over many expiry blocks, or once the store fixes this.</text>
+</svg>
