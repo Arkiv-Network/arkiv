@@ -55,7 +55,7 @@ pub(crate) fn blocks_base(
 /// Rows are pruned below some ordinal and kept from it on, so it is found by
 /// galloping to an ordinal that is not pruned and bisecting below it: a few
 /// dozen reads, once per process.
-/// 
+///
 /// ToDo: The current implementation is inefficient, this can be replaced with a direct call
 /// to GolemDB's API once https://github.com/Arkiv-Network/golemdb/issues/239 is implemented.
 fn oldest_kept(store: &HostStore) -> ProviderResult<Option<(SegmentOrdinal, SegmentRow)>> {
