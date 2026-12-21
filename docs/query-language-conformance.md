@@ -24,7 +24,7 @@ changing the code and changing the spec).
 | [Q1](#q1--not-fails-on-golemdb) | `NOT` fails on GolemDB with an internal error | GolemDB adapter, RPC | P1 | done |
 | [Q2](#q2--golemdb-treats-key-and-bytes32-as-one-type) | GolemDB treats `key` and `bytes32` as one type | GolemDB adapter | P1 | open |
 | [Q3](#q3--range-operators-only-on-numeric-types) | Range operators only on numeric types | parser, store | P1 | done |
-| [Q4](#q4---is-rejected) | `!=` is rejected | parser, AST | P2 | open |
+| [Q4](#q4---is-rejected) | `!=` is rejected | parser, AST | P2 | done |
 | [Q5](#q5--between-is-not-implemented) | `BETWEEN` is not implemented | lexer, parser, AST, store | P2 | done |
 | [Q6](#q6--untagged-quoted-strings-accepted-for-system-attributes) | Untagged quoted strings accepted for `$owner` `$creator` `$key` | parser | P3 | decision |
 | [Q7](#q7--type-tags-are-case-insensitive) | Type tags are case-insensitive | lexer, parser | P3 | decision |
@@ -33,8 +33,8 @@ changing the code and changing the spec).
 | [S1–S6](#spec-text-issues) | Problems in the spec text itself | spec | P2 | open |
 | [D1–D2](#out-of-date-crate-docs) | Out-of-date crate docs | docs | P3 | in progress |
 
-Suggested order: Q2 first, since it affects every deployment. Q1, Q3 and
-Q5 are done, and Q3 unblocks Q4.
+Suggested order: Q2 first, since it affects every deployment. Q1, Q3, Q4 and
+Q5 are done.
 
 ---
 
@@ -81,7 +81,9 @@ matches a `bytes32`-typed `parent`.
 so the adapter cannot tell them apart:
 - `parent = key(X)` also matches a `bytes32`-typed `parent` holding `X`, and
   the reverse. The same holds for the range comparisons Q3 enabled:
-  `parent > key(X)` also matches `bytes32`-typed `parent` values above `X`.
+  `parent > key(X)` also matches `bytes32`-typed `parent` values above `X`,
+  and for `!=` (Q4): `parent != key(X)` also matches `bytes32`-typed ones
+  other than `X`.
 - `typeof(x) = bytes32` also finds `key`-typed attributes, and for now
   `typeof(x) = key` is mapped to the same `bytes32` presence test, so it also
   finds `bytes32`-typed attributes.
@@ -156,7 +158,7 @@ as one byte, `0x00` or `0x01`. No adapter change was needed.
 - GolemDB adapter: `a_range_on_a_non_numeric_type_is_a_range_of_that_type` in
   [crates/arkiv-golemdb/src/convert/query.rs](../crates/arkiv-golemdb/src/convert/query.rs).
 - Parser, including `$owner`, `$creator` and `$key`:
-  `ranges_are_allowed_on_every_type` and
+  `every_type_takes_every_comparison` and
   `ranges_are_allowed_on_the_system_attributes` in
   [crates/arkiv-query/src/parse/mod.rs](../crates/arkiv-query/src/parse/mod.rs).
 - Live node (GolemDB): `query_operator_classes_over_a_live_node` in
@@ -179,31 +181,52 @@ on GolemDB.
 
 ## Q4 — `!=` is rejected
 
-**Status:** open · **Priority:** P2 · **Depends on:** Q3 (done)
+**Status:** done · **Priority:** P2
 
 **Spec:** `!=` is typed value-negation: the attribute is set and indexed as
 that type, and its value differs. It is listed for every type except `bytes`.
 
-**Code:** the parser rejects it on purpose with
-`-32002 "!= is not part of the query language"`. The AST has no variant for
-it.
+**Before:** the parser rejected it on purpose with
+`-32002 "!= is not part of the query language"`, and the AST had no variant
+for it.
 
-**Where:**
-- [`Parser::parse_predicate`, crates/arkiv-query/src/parse/mod.rs:331-334](../crates/arkiv-query/src/parse/mod.rs#L331-L334)
-- [`Query`, crates/arkiv-interfaces/src/query.rs:30-70](../crates/arkiv-interfaces/src/query.rs#L30-L70)
-- e2e test asserting the rejection: [bin/arkiv-reth/tests/e2e.rs:761](../bin/arkiv-reth/tests/e2e.rs#L761)
-- `cut_operators_name_their_replacement` in [crates/arkiv-query/src/parse/mod.rs](../crates/arkiv-query/src/parse/mod.rs)
+**Resolution:** a predicate of its own at every layer, not desugared to
+`a < v OR a > v`, since GolemDB has it as one leaf (GolemDB #236).
+- Parser: `!=` takes a value under the rules `=` does
+  ([`Parser::parse_predicate`, crates/arkiv-query/src/parse/mod.rs](../crates/arkiv-query/src/parse/mod.rs)).
+- AST and store: `Query::Neq` lowers to `CompareOp::Neq`, which every type `=`
+  takes admits, so `bytes` is `InvalidQuery`
+  ([`Query`, crates/arkiv-interfaces/src/query.rs](../crates/arkiv-interfaces/src/query.rs),
+  [`CompareOp`, crates/arkiv-interfaces/src/store.rs](../crates/arkiv-interfaces/src/store.rs)).
+- GolemDB: `golemdb::Filter::Neq`
+  ([`leaf`, crates/arkiv-golemdb/src/convert/query.rs](../crates/arkiv-golemdb/src/convert/query.rs)).
 
-**Suggested approach:** with Q3 done, `a != v` can be lowered to
-`a < v OR a > v`. That is exactly the spec's typed value-negation, which
-`NOT (a = v)`, the full complement, is not.
+It is not `NOT (a = v)`, the full complement, which also matches entities where
+`a` is unset, unindexed or of another type.
 
-**Tasks:**
-- [ ] Decide between an AST variant and desugaring in the parser.
-- [ ] Implement it.
-- [ ] Tests: `!=` never matches an unset, unindexed or differently-typed
-      attribute (unlike `NOT (a = v)`).
-- [ ] Update the tests listed above.
+**Cost:** GolemDB reads every distinct value of the type under the name, even
+after a selective first child of an `AND`, where a `NOT (a = v)` reads one. On
+an attribute with many values, `$key` above all, `!=` costs what a range over
+all of them does.
+
+**Tests:**
+- Parser: `not_equal_is_a_typed_predicate`, `a_malformed_not_equal_is_refused`
+  and `every_type_takes_every_comparison`.
+- Lowering: `not_equal_is_either_side_of_its_value` and
+  `not_equal_needs_an_attribute_of_its_type`.
+- Every store: `query_neq_matches_other_values_of_the_same_type` in
+  [crates/arkiv-interfaces/src/store/conformance.rs](../crates/arkiv-interfaces/src/store/conformance.rs).
+- GolemDB adapter: `a_neq_is_golemdbs_neq`.
+- GolemDB on disk, through the parser:
+  `not_equal_matches_other_values_of_the_same_type`,
+  `not_equal_runs_on_every_type`, `not_equal_leaves_out_only_its_own_string`,
+  `not_equal_sorts_and_pages_like_any_filter`,
+  `not_equal_follows_an_attribute_that_changes_type_or_index` and
+  `not_and_not_equal_follow_patches_and_deletes` in
+  [crates/arkiv-golemdb/tests/query.rs](../crates/arkiv-golemdb/tests/query.rs).
+- Live node: `not_queries_over_a_live_node` and
+  `not_queries_sort_and_page_over_a_live_node` in
+  [bin/arkiv-reth/tests/e2e.rs](../bin/arkiv-reth/tests/e2e.rs).
 
 **Done when:** `a != i32(3)` parses and matches exactly the entities with an
 indexed `i32` `a` other than 3, on GolemDB.
@@ -433,9 +456,9 @@ itself, to fix in the spec.
 
 ## Out-of-date crate docs
 
-- [ ] **D1.** The crate docs in [crates/arkiv-query/src/lib.rs](../crates/arkiv-query/src/lib.rs)
-      say `!=` is reserved. Accurate today, but they will need rewriting with
-      Q4. (The ordering paragraph was rewritten with Q3.)
+- [x] **D1.** The crate docs in [crates/arkiv-query/src/lib.rs](../crates/arkiv-query/src/lib.rs)
+      said `!=` is reserved. Rewritten with Q4. (The ordering paragraph was
+      rewritten with Q3.)
 - [ ] **D2.** The `Token::Int` doc in [crates/arkiv-query/src/lexer.rs](../crates/arkiv-query/src/lexer.rs)
       says "System attributes only", which is no longer true. (The lexer
       header, which called `EXISTS` and `TYPEOF` "reserved but
@@ -459,7 +482,7 @@ takes 40 hex digits, and `key` and `bytes32` take 64.
 | `"between" = true` | OK | OK (was `-32001`) | tests | Q9 ✓ |
 | `str = str('x')` | OK | OK (was `-32001`) | tests | Q9 ✓ |
 | `* ORDER BY "and":str` | OK | OK (was `-32001`) | tests | Q9 ✓ |
-| `a != i32(3)` | OK | `-32002` | parser | Q4 |
+| `a != i32(3)` | OK | OK (was `-32002`) | tests | Q4 ✓ |
 | `name >= str('a')` | OK | OK (was `-32002`) | tests | Q3 ✓ |
 | `flag > false` | OK | OK (was `-32002`) | tests | Q3 ✓ |
 | `$owner > addr(0x…)` | OK | OK (was `-32002`) | tests | Q3 ✓ |
@@ -490,6 +513,8 @@ Behavior that matches §4; keep it that way while fixing the items above.
   an error.
 - `< <= > >=` on every type except `bytes`, in the spec's order, on GolemDB
   (Q3).
+- `!=` on every type except `bytes`, matching only an indexed attribute of the
+  value's type with another value (Q4).
 - `BETWEEN`, inclusive at both ends, with its own `AND`, one type for both
   bounds, and nothing matched when `lo > hi`; one GolemDB range (Q5).
 - `exists` and `typeof` see only indexed user attributes and refuse `$` names.

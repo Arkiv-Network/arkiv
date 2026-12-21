@@ -307,13 +307,13 @@ impl<'a> Parser<'a> {
         let Some(operator) = self.advance() else {
             return Err(ParseError::syntax(
                 self.end,
-                "expected a comparison operator (= < <= > >= BETWEEN STARTSWITH) after the \
+                "expected a comparison operator (= != < <= > >= BETWEEN STARTSWITH) after the \
                  attribute",
             ));
         };
 
         match operator.token {
-            Token::Eq | Token::Lt | Token::Lte | Token::Gt | Token::Gte => {
+            Token::Eq | Token::Neq | Token::Lt | Token::Lte | Token::Gt | Token::Gte => {
                 let (value, _) = self.parse_value(&key)?;
                 Ok(comparison(&operator.token, key, value))
             }
@@ -328,13 +328,9 @@ impl<'a> Parser<'a> {
                 }
                 Ok(Query::StartsWith { key, value })
             }
-            Token::Neq => Err(ParseError::type_error(
-                operator.start,
-                "!= is not part of the query language — write NOT (attr = value) for the complement",
-            )),
             _ => Err(ParseError::syntax(
                 operator.start,
-                "expected a comparison operator (= < <= > >= BETWEEN STARTSWITH)",
+                "expected a comparison operator (= != < <= > >= BETWEEN STARTSWITH)",
             )),
         }
     }
@@ -626,11 +622,12 @@ enum Presence {
 fn comparison(operator: &Token, key: AnnotKey, value: AnnotVal) -> Query {
     match operator {
         Token::Eq => Query::Eq { key, value },
+        Token::Neq => Query::Neq { key, value },
         Token::Lt => Query::Lt { key, value },
         Token::Lte => Query::Lte { key, value },
         Token::Gt => Query::Gt { key, value },
         Token::Gte => Query::Gte { key, value },
-        // `parse_predicate` only reaches here with the five above.
+        // `parse_predicate` only reaches here with the six above.
         _ => unreachable!("comparison called with a non-comparison operator"),
     }
 }
@@ -755,6 +752,7 @@ fn and_or_depth(query: &Query) -> usize {
         Query::Not(inner) => and_or_depth(inner),
         Query::All
         | Query::Eq { .. }
+        | Query::Neq { .. }
         | Query::Gt { .. }
         | Query::Gte { .. }
         | Query::Lt { .. }
@@ -990,10 +988,10 @@ mod tests {
 
     // ── the operator × type matrix ──────────────────────────────────────
 
-    /// Every type the language can write is ordered, so each takes every
-    /// range operator.
+    /// Every type the language can write is compared for equality and ordered,
+    /// so each takes every comparison operator.
     #[test]
-    fn ranges_are_allowed_on_every_type() {
+    fn every_type_takes_every_comparison() {
         let values = [
             "i32(1)".to_string(),
             "u64(1)".to_string(),
@@ -1006,7 +1004,7 @@ mod tests {
             format!("bytes32({})", word_hex("ab")),
         ];
         for value in &values {
-            for operator in ["<", "<=", ">", ">="] {
+            for operator in ["=", "!=", "<", "<=", ">", ">="] {
                 let query = format!("a {operator} {value}");
                 assert!(parse(&query).is_ok(), "{query}: {:?}", parse(&query));
             }
@@ -1045,6 +1043,64 @@ mod tests {
                 value: AttributeValue::EntityKey([0xab; 32]),
             }
         );
+    }
+
+    /// `!=` is a predicate of its own, typed by its value as `=` is, and not
+    /// the complement of `=`.
+    #[test]
+    fn not_equal_is_a_typed_predicate() {
+        let level_is_not_ten = Query::Neq {
+            key: user("level"),
+            value: AttributeValue::Int(10),
+        };
+        for query in ["level != i32(10)", "level != 10", "level!=10"] {
+            assert_eq!(parse(query).unwrap(), level_is_not_ten, "{query}");
+        }
+        assert_ne!(
+            parse("level != u64(10)").unwrap(),
+            level_is_not_ten,
+            "another type is another predicate"
+        );
+        assert_ne!(parse("NOT (level = 10)").unwrap(), level_is_not_ten);
+
+        assert_eq!(
+            parse(&format!("$owner != addr({})", addr_hex("ab"))).unwrap(),
+            Query::Neq {
+                key: built_in(BuiltIn::Owner),
+                value: AttributeValue::EthereumAddress([0xab; 20]),
+            }
+        );
+        assert_eq!(
+            parse("$expiresAt != u64(7)").unwrap(),
+            Query::Neq {
+                key: built_in(BuiltIn::ExpiresAt),
+                value: AttributeValue::U64(7),
+            }
+        );
+    }
+
+    /// `!=` holds its value to the rules `=` does, and stands only between an
+    /// attribute and a value.
+    #[test]
+    fn a_malformed_not_equal_is_refused() {
+        for (query, kind) in [
+            // The value's rules.
+            ("name != 'Bob'", ParseErrorKind::TypeError),
+            ("$expiresAt != 7", ParseErrorKind::TypeError),
+            ("$owner != i32(5)", ParseErrorKind::TypeError),
+            ("level != i32(2147483648)", ParseErrorKind::LiteralError),
+            // Its place.
+            ("level !=", ParseErrorKind::MalformedInputError),
+            ("!= 10", ParseErrorKind::MalformedInputError),
+            ("level != = 10", ParseErrorKind::MalformedInputError),
+            ("level ! = 10", ParseErrorKind::MalformedInputError),
+            ("not != true", ParseErrorKind::MalformedInputError),
+            // `typeof` and `exists` are not attributes to compare.
+            ("typeof(level) != i32", ParseErrorKind::MalformedInputError),
+            ("exists(level) != true", ParseErrorKind::MalformedInputError),
+        ] {
+            assert_eq!(kind_of(query), kind, "{query}");
+        }
     }
 
     #[test]
@@ -1475,13 +1531,6 @@ mod tests {
     // ── what this version deliberately leaves out ───────────────────────
 
     #[test]
-    fn cut_operators_name_their_replacement() {
-        let err = parse("level != i32(10)").unwrap_err();
-        assert_eq!(err.kind, ParseErrorKind::TypeError);
-        assert!(err.message.contains("NOT (attr = value)"), "{err}");
-    }
-
-    #[test]
     fn the_removed_symbol_operators_are_gone() {
         for query in [
             "a = true && b = true",
@@ -1520,6 +1569,17 @@ mod tests {
             parse("NOT a = true AND b = true").unwrap(),
             Query::And(vec![
                 Query::Not(Box::new(is_bool("a", true))),
+                is_bool("b", true)
+            ])
+        );
+        // Over a `!=`, it negates the predicate, not its value.
+        assert_eq!(
+            parse("NOT a != true AND b = true").unwrap(),
+            Query::And(vec![
+                Query::Not(Box::new(Query::Neq {
+                    key: user("a"),
+                    value: AttributeValue::Bool(true),
+                })),
                 is_bool("b", true)
             ])
         );
@@ -1870,6 +1930,7 @@ mod tests {
         vec![
             format!("{name} = i32(7)"),
             format!("{name} = 7"),
+            format!("{name} != 7"),
             format!("{name} < u64(7)"),
             format!("{name} <= u256(7)"),
             format!("{name} > dec(7.5)"),
@@ -1903,6 +1964,7 @@ mod tests {
             match query {
                 Query::All => {}
                 Query::Eq { key, .. }
+                | Query::Neq { key, .. }
                 | Query::Gt { key, .. }
                 | Query::Gte { key, .. }
                 | Query::Lt { key, .. }

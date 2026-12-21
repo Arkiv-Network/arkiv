@@ -4,7 +4,9 @@
 //!
 //! The filter crosses node for node: an `And`, `Or` or `Not` is GolemDB's own,
 //! over the same children in the same order, and each predicate is one leaf. A
-//! `Between` is one `Range` leaf, both sides included.
+//! `Between` is one `Range` leaf, both sides included, and a `Neq` GolemDB's
+//! own: the attribute holds another value of the same type. It reads every
+//! distinct value of that type under the name, as a range over them all does.
 //! Nothing is merged or rearranged, so GolemDB runs the query as it was
 //! written. Both take a `Not` as the full complement: a record lacking the
 //! attribute a leaf under it tests, holding it under another type, or holding
@@ -172,6 +174,10 @@ fn leaf(predicate: &Predicate) -> Result<golemdb::Filter, StoreError> {
         |lower, upper| Bounds::try_new(cell_type(type_id)?, lower, upper).map_err(invalid_query);
     Ok(match op {
         CompareOp::Eq => golemdb::Filter::Eq {
+            field,
+            value: EqValue::try_from(operand(type_id, value)?).map_err(invalid_query)?,
+        },
+        CompareOp::Neq => golemdb::Filter::Neq {
             field,
             value: EqValue::try_from(operand(type_id, value)?).map_err(invalid_query)?,
         },
@@ -583,6 +589,44 @@ mod tests {
         }
     }
 
+    /// A `Neq` is GolemDB's own leaf, not a `Not` of an `Eq`, which would also
+    /// match the records without the attribute.
+    #[test]
+    fn a_neq_is_golemdbs_neq() {
+        for (arkiv, field, value) in [
+            (u64_is("n", CompareOp::Neq, 7), "n", EqValue::of(U64, 7)),
+            (
+                i32_is("level", CompareOp::Neq, -5),
+                "level",
+                EqValue::of(I32, -5),
+            ),
+            (
+                str_is("color", CompareOp::Neq, "blue"),
+                "color",
+                EqValue::of(Str, "blue"),
+            ),
+            // A `key` is GolemDB's 32 fixed bytes, as a `bytes32` is.
+            (
+                predicate("parent", CompareOp::Neq, TypeId::KEY, &[0xab; 32]),
+                "parent",
+                EqValue::of(Bytes32, [0xab; 32]),
+            ),
+        ] {
+            let expected = golemdb::Filter::Neq {
+                field: cell_name(field),
+                value,
+            };
+            assert_eq!(
+                query_op(&query(arkiv.clone()), None)
+                    .unwrap()
+                    .request()
+                    .filter,
+                expected,
+                "{arkiv:?}"
+            );
+        }
+    }
+
     /// Arkiv's two's complement becomes GolemDB's sign-flipped encoding.
     #[test]
     fn a_signed_value_is_encoded_as_golemdb_encodes_it() {
@@ -612,6 +656,7 @@ mod tests {
             predicate("hash", CompareOp::Prefix, TypeId::BYTES32, &[0; 32]),
             u64_is("n", CompareOp::Prefix, 1),
             predicate("blob", CompareOp::Eq, TypeId::BYTES, b"x"),
+            predicate("blob", CompareOp::Neq, TypeId::BYTES, b"x"),
             between("blob", TypeId::BYTES, b"x", b"y"),
         ] {
             for filter in [

@@ -71,7 +71,10 @@ mod tests {
             code_for("rank = = u256(1)"),
             rpc_error_codes::MALFORMED_INPUT
         );
-        assert_eq!(code_for("rank != u256(1)"), rpc_error_codes::TYPE_ERROR);
+        assert_eq!(
+            code_for("rank STARTSWITH u256(1)"),
+            rpc_error_codes::TYPE_ERROR
+        );
         assert_eq!(
             code_for("rank = i32(2147483648)"),
             rpc_error_codes::LITERAL_ERROR

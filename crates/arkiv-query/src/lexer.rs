@@ -107,7 +107,6 @@ pub(crate) enum Token {
     /// `TYPEOF` — opens `typeof(name) = tag`.
     TypeOf,
     Eq,
-    /// Lexed only so the parser can explain why `!=` is not in the language.
     Neq,
     Lt,
     Lte,

@@ -80,6 +80,7 @@ pub fn run_part_one<S: StoreExt>(store_generator: &dyn Fn() -> S) {
     projection_limits_returned_cells(store_generator);
     query_and_intersects_its_children(store_generator);
     query_not_excludes_matches(store_generator);
+    query_neq_matches_other_values_of_the_same_type(store_generator);
     query_presence_matches_records_carrying_the_attribute(store_generator);
     query_sorts_ascending_and_descending(store_generator);
     query_sort_puts_records_without_a_value_below_every_value(store_generator);
@@ -1730,6 +1731,55 @@ fn query_not_excludes_matches<S: Store>(store_generator: &dyn Fn() -> S) {
         matched_keys(&store, at, &paged_query(not_a, 0, 10)),
         vec![record_key(3)],
         "the one record whose kind is not `a`"
+    );
+}
+
+/// A `Neq` matches the attributes of its value's type holding another value.
+/// Unlike a `Not` of the `Eq`, it takes no record without the attribute, with
+/// another type there, or holding it as a field. Its own complement takes
+/// those, and the records holding the value.
+fn query_neq_matches_other_values_of_the_same_type<S: Store>(store_generator: &dyn Fn() -> S) {
+    let mut store = store_generator();
+    let branch = store.begin(None).unwrap();
+    for (ordinal, pair) in [
+        (1u8, ("kind", str_attribute("a"))),
+        (2, ("kind", str_attribute("b"))),
+        // Sorts before `a`, where the rest sort after it.
+        (3, ("kind", str_attribute("A"))),
+        (4, ("kind", u64_attribute(1))),
+        (5, ("other", str_attribute("b"))),
+        (6, ("kind", Cell::field(TypeId::STR, b"b".to_vec()))),
+    ] {
+        create_record(&mut store, branch, record_key(ordinal), &[pair]);
+    }
+    let at = store.commit(branch).unwrap();
+
+    let kind_is_not = |type_id, value: &[u8]| {
+        Filter::Predicate(Predicate {
+            cell: "kind".to_string(),
+            test: Test::Compare {
+                op: CompareOp::Neq,
+                type_id,
+                value: value.to_vec(),
+            },
+        })
+    };
+    let found = |filter: Filter| matched_keys(&store, at, &paged_query(filter, 0, 10));
+    let keys = |ordinals: &[u8]| ordinals.iter().copied().map(record_key).collect::<Vec<_>>();
+
+    assert_eq!(found(kind_is_not(TypeId::STR, b"a")), keys(&[2, 3]));
+    assert_eq!(
+        found(kind_is_not(TypeId::STR, b"c")),
+        keys(&[1, 2, 3]),
+        "a value no record holds"
+    );
+    assert!(
+        found(kind_is_not(TypeId::U64, &1u64.to_be_bytes())).is_empty(),
+        "the one u64 holds the value"
+    );
+    assert_eq!(
+        found(Filter::Not(Box::new(kind_is_not(TypeId::STR, b"a")))),
+        keys(&[1, 4, 5, 6])
     );
 }
 

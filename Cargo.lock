@@ -2066,7 +2066,7 @@ dependencies = [
  "bitflags 2.13.1",
  "cexpr",
  "clang-sys",
- "itertools 0.13.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "regex",
@@ -3989,7 +3989,7 @@ dependencies = [
 [[package]]
 name = "golemdb-api"
 version = "0.1.0"
-source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#8289f7b72b5876e8ec799479c87a3626169bee75"
+source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#e7ff59ab395c72299dba0a0fe7d02777861b06cb"
 dependencies = [
  "golemdb-branch",
  "golemdb-cells",
@@ -4011,7 +4011,7 @@ dependencies = [
 [[package]]
 name = "golemdb-branch"
 version = "0.1.0"
-source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#8289f7b72b5876e8ec799479c87a3626169bee75"
+source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#e7ff59ab395c72299dba0a0fe7d02777861b06cb"
 dependencies = [
  "golemdb-cells",
  "golemdb-immutable-data",
@@ -4026,7 +4026,7 @@ dependencies = [
 [[package]]
 name = "golemdb-cells"
 version = "0.1.0"
-source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#8289f7b72b5876e8ec799479c87a3626169bee75"
+source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#e7ff59ab395c72299dba0a0fe7d02777861b06cb"
 dependencies = [
  "golemdb-history",
  "golemdb-merkle",
@@ -4038,7 +4038,7 @@ dependencies = [
 [[package]]
 name = "golemdb-history"
 version = "0.1.0"
-source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#8289f7b72b5876e8ec799479c87a3626169bee75"
+source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#e7ff59ab395c72299dba0a0fe7d02777861b06cb"
 dependencies = [
  "golemdb-storage",
  "roaring",
@@ -4048,7 +4048,7 @@ dependencies = [
 [[package]]
 name = "golemdb-immutable-data"
 version = "0.1.0"
-source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#8289f7b72b5876e8ec799479c87a3626169bee75"
+source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#e7ff59ab395c72299dba0a0fe7d02777861b06cb"
 dependencies = [
  "golemdb-cells",
  "golemdb-storage",
@@ -4060,7 +4060,7 @@ dependencies = [
 [[package]]
 name = "golemdb-index"
 version = "0.1.0"
-source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#8289f7b72b5876e8ec799479c87a3626169bee75"
+source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#e7ff59ab395c72299dba0a0fe7d02777861b06cb"
 dependencies = [
  "golemdb-cells",
  "golemdb-history",
@@ -4073,7 +4073,7 @@ dependencies = [
 [[package]]
 name = "golemdb-merkle"
 version = "0.1.0"
-source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#8289f7b72b5876e8ec799479c87a3626169bee75"
+source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#e7ff59ab395c72299dba0a0fe7d02777861b06cb"
 dependencies = [
  "blake3",
  "golemdb-storage",
@@ -4086,7 +4086,7 @@ dependencies = [
 [[package]]
 name = "golemdb-metering"
 version = "0.1.0"
-source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#8289f7b72b5876e8ec799479c87a3626169bee75"
+source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#e7ff59ab395c72299dba0a0fe7d02777861b06cb"
 dependencies = [
  "golemdb-cells",
  "golemdb-storage",
@@ -4098,7 +4098,7 @@ dependencies = [
 [[package]]
 name = "golemdb-pruning"
 version = "0.1.0"
-source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#8289f7b72b5876e8ec799479c87a3626169bee75"
+source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#e7ff59ab395c72299dba0a0fe7d02777861b06cb"
 dependencies = [
  "golemdb-cells",
  "golemdb-history",
@@ -4110,7 +4110,7 @@ dependencies = [
 [[package]]
 name = "golemdb-query"
 version = "0.1.0"
-source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#8289f7b72b5876e8ec799479c87a3626169bee75"
+source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#e7ff59ab395c72299dba0a0fe7d02777861b06cb"
 dependencies = [
  "golemdb-branch",
  "golemdb-cells",
@@ -4126,7 +4126,7 @@ dependencies = [
 [[package]]
 name = "golemdb-record"
 version = "0.1.0"
-source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#8289f7b72b5876e8ec799479c87a3626169bee75"
+source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#e7ff59ab395c72299dba0a0fe7d02777861b06cb"
 dependencies = [
  "golemdb-branch",
  "golemdb-cells",
@@ -4142,12 +4142,12 @@ dependencies = [
 [[package]]
 name = "golemdb-storage"
 version = "0.1.0"
-source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#8289f7b72b5876e8ec799479c87a3626169bee75"
+source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#e7ff59ab395c72299dba0a0fe7d02777861b06cb"
 
 [[package]]
 name = "golemdb-storage-mdbx"
 version = "0.1.0"
-source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#8289f7b72b5876e8ec799479c87a3626169bee75"
+source = "git+https://github.com/Arkiv-Network/golemdb?branch=main#e7ff59ab395c72299dba0a0fe7d02777861b06cb"
 dependencies = [
  "golemdb-storage",
  "libmdbx",

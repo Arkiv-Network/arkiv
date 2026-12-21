@@ -56,6 +56,7 @@ impl From<&Query> for Filter {
                 test: Test::Exists { type_id: None },
             }),
             Query::Eq { key, value } => compare(key, CompareOp::Eq, value),
+            Query::Neq { key, value } => compare(key, CompareOp::Neq, value),
             Query::Gt { key, value } => compare(key, CompareOp::Gt, value),
             Query::Gte { key, value } => compare(key, CompareOp::Gte, value),
             Query::Lt { key, value } => compare(key, CompareOp::Lt, value),
@@ -99,6 +100,13 @@ mod tests {
 
     fn eq(name: &str, n: i32) -> Query {
         Query::Eq {
+            key: user(name),
+            value: AttributeValue::Int(n),
+        }
+    }
+
+    fn neq(name: &str, n: i32) -> Query {
+        Query::Neq {
             key: user(name),
             value: AttributeValue::Int(n),
         }
@@ -218,6 +226,61 @@ mod tests {
             value: AttributeValue::Int(5)
         }));
         assert!(!at(eq("a", 4)));
+        assert!(at(neq("a", 4)));
+        assert!(!at(neq("a", 5)));
+    }
+
+    /// `a != v` is `a < v OR a > v`, on either side of zero too.
+    #[test]
+    fn not_equal_is_either_side_of_its_value() {
+        let values = [i32::MIN, -1, 0, 1, i32::MAX];
+        for operand in values {
+            let (key, value) = (user("a"), AttributeValue::Int(operand));
+            let either_side = Query::Or(vec![
+                Query::Lt {
+                    key: key.clone(),
+                    value: value.clone(),
+                },
+                Query::Gt { key, value },
+            ]);
+            for held in values {
+                let rec = record(&[("a", held)]);
+                assert_eq!(
+                    matches(&neq("a", operand), &rec),
+                    held != operand,
+                    "{held} != {operand}"
+                );
+                assert_eq!(
+                    matches(&either_side, &rec),
+                    held != operand,
+                    "{held} on either side of {operand}"
+                );
+            }
+        }
+    }
+
+    /// `a != v` asks for an `a` of `v`'s type: an entity without one, or with
+    /// another type there, is in the complement of `a = v` only.
+    #[test]
+    fn not_equal_needs_an_attribute_of_its_type() {
+        let complement = Query::Not(Box::new(eq("a", 1)));
+        let mut other_type = record(&[]);
+        other_type
+            .cells
+            .push((CellName::from("a"), Cell::attribute(TypeId::BOOL, vec![0])));
+        let mut unindexed = record(&[]);
+        unindexed.cells.push((
+            CellName::from("a"),
+            Cell::field(TypeId::I32, AttributeValue::Int(2).encode()),
+        ));
+        for (case, rec) in [
+            ("no attribute", record(&[("b", 2)])),
+            ("another type", other_type),
+            ("an unindexed attribute", unindexed),
+        ] {
+            assert!(!matches(&neq("a", 1), &rec), "{case}");
+            assert!(matches(&complement, &rec), "{case}");
+        }
     }
 
     /// `a BETWEEN lo AND hi`, of `i32` bounds.

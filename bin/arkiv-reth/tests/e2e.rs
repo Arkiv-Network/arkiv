@@ -712,7 +712,8 @@ async fn query_operator_classes_over_a_live_node() {
         ("rank >= u256(20) && team = str('blue')", "-32001"), // removed operator
         ("$expiresAt >= 1", "-32002"),                        // system u64 needs its tag
         ("$createdAt >= u64(1)", "-32002"),                   // returned, never queried
-        ("rank != u256(30)", "-32002"),                       // != is not in the language
+        ("typeof(rank) != u256", "-32001"),                   // typeof takes = only
+        ("$expiresAt != 1", "-32002"),                        // != types its value as = does
         ("rank STARTSWITH u256(1)", "-32002"),                // a prefix needs a str
         ("rank BETWEEN u256(1) AND i32(5)", "-32002"),        // bounds of two types
         ("between = true", "-32001"),                         // a bare keyword: quote it
@@ -1217,10 +1218,11 @@ async fn query_words_as_attribute_names_over_a_live_node() {
     assert!(attr_value(&patched, "not").is_null(), "unset: {patched}");
 }
 
-/// `NOT` is the only negation, and it is the full complement over the live
-/// entities: it also matches those without the attribute, with another type
-/// there or with it unindexed, and it follows them as they are patched and
-/// deleted. A page, a selected count and `arkiv_getEntityCount` agree.
+/// `NOT` is the full complement over the live entities: it also matches those
+/// without the attribute, with another type there or with it unindexed. `!=`
+/// matches none of these, only another value of the same type. Both follow the
+/// entities as they are patched and deleted, and a page, a selected count and
+/// `arkiv_getEntityCount` agree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn not_queries_over_a_live_node() {
     let (_node, client, caller) = spawn_dev(DEV_KEY_0).await;
@@ -1287,6 +1289,15 @@ async fn not_queries_over_a_live_node() {
     // `exists` sees indexed attributes only, so 7 is in its complement.
     matches("NOT exists(rank)", &[5, 7]).await;
 
+    matches("rank != u256(30)", &[0, 1, 3, 4]).await;
+    // 7 holds another value, 30, but unindexed.
+    matches("rank != u256(10)", &[1, 2, 3, 4]).await;
+    matches("rank != str('10')", &[6]).await;
+    matches("rank != i32(10)", &[]).await;
+    matches("team != str('blue')", &[0, 1, 4, 5]).await;
+    matches("NOT (rank != u256(30))", &[2, 5, 6, 7]).await;
+    matches("rank != u256(10) AND team != str('blue')", &[1, 4]).await;
+
     // 2 leaves rank 30, 0 loses its rank, and 1 is deleted.
     client
         .execute(vec![
@@ -1300,11 +1311,13 @@ async fn not_queries_over_a_live_node() {
         .await;
     matches("NOT (rank = u256(30))", &[0, 2, 3, 4, 5, 6, 7]).await;
     matches("NOT exists(rank)", &[0, 5, 7]).await;
+    matches("rank != u256(30)", &[2, 3, 4]).await;
 }
 
 /// A `NOT` query sorts and pages like any other. Its complement holds an
 /// entity without the sort attribute, which sorts below every value: first
-/// ascending, last descending. A cursor carries it on, with its count.
+/// ascending, last descending. A cursor carries it on, with its count. So does
+/// a `!=` query, which has no match without the attribute it tests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn not_queries_sort_and_page_over_a_live_node() {
     // A later page is read at the first page's block, and GolemDB queries at
@@ -1339,7 +1352,7 @@ async fn not_queries_sort_and_page_over_a_live_node() {
         .expect("the first page");
     assert_eq!(ordered_keys(&first), keys(&[4, 1, 0]));
     assert_eq!(first["count"], "0x4");
-    let rest = next_page(&client, descending, three, &first).await;
+    let rest = next_page(&client, descending, three.clone(), &first).await;
     assert_eq!(ordered_keys(&rest), keys(&[5]));
     assert_eq!(rest["count"], "0x4", "the match set, not the page");
     assert!(rest.get("cursor").is_none());
@@ -1349,6 +1362,19 @@ async fn not_queries_sort_and_page_over_a_live_node() {
         ordered_keys(&client.query(ascending, 100, None).await),
         keys(&[5, 0, 1, 4])
     );
+
+    // Any rank but 20, so not 5, which has none.
+    let not_twenty = "rank != u256(20) ORDER BY rank:u256 DESC";
+    let first = client
+        .query_raw(not_twenty, three.clone())
+        .await
+        .expect("the first page");
+    assert_eq!(ordered_keys(&first), keys(&[4, 3, 2]));
+    assert_eq!(first["count"], "0x4");
+    let rest = next_page(&client, not_twenty, three, &first).await;
+    assert_eq!(ordered_keys(&rest), keys(&[0]));
+    assert_eq!(rest["count"], "0x4", "the match set, not the page");
+    assert!(rest.get("cursor").is_none());
 }
 
 /// A cursor carries a query on from the page it came with: through `$all`, a

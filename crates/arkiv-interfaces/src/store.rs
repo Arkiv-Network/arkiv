@@ -523,6 +523,10 @@ pub enum ReadTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompareOp {
     Eq,
+    /// Another value of the same type. Not the complement of `Eq`, which is a
+    /// [`Filter::Not`] over it: a record without the attribute, or with another
+    /// type there, does not match.
+    Neq,
     Lt,
     Lte,
     Gt,
@@ -535,7 +539,7 @@ impl CompareOp {
     /// Whether `class` admits this operation.
     pub const fn permitted_by(self, class: IndexClass) -> bool {
         match self {
-            Self::Eq => !matches!(class, IndexClass::None),
+            Self::Eq | Self::Neq => !matches!(class, IndexClass::None),
             Self::Lt | Self::Lte | Self::Gt | Self::Gte => class.supports_range(),
             Self::Prefix => class.supports_prefix(),
         }
@@ -1517,12 +1521,13 @@ impl Predicate {
 
 /// Compare a stored value against a predicate's operand.
 ///
-/// Equality and prefix work on the canonical bytes directly; ordering works on
+/// Equality, its negation and prefix work on the canonical bytes directly; ordering works on
 /// [`order_encoding`], which for signed types is not the same.
 fn compare(op: CompareOp, stored: &[u8], operand: &[u8], type_id: TypeId) -> bool {
     match op {
         CompareOp::Prefix => stored.starts_with(operand),
         CompareOp::Eq => stored == operand,
+        CompareOp::Neq => stored != operand,
         CompareOp::Lt | CompareOp::Lte | CompareOp::Gt | CompareOp::Gte => {
             let left = order_encoding(stored, type_id);
             let right = order_encoding(operand, type_id);
@@ -1531,7 +1536,9 @@ fn compare(op: CompareOp, stored: &[u8], operand: &[u8], type_id: TypeId) -> boo
                 CompareOp::Lte => left <= right,
                 CompareOp::Gt => left > right,
                 CompareOp::Gte => left >= right,
-                CompareOp::Eq | CompareOp::Prefix => unreachable!("handled above"),
+                CompareOp::Eq | CompareOp::Neq | CompareOp::Prefix => {
+                    unreachable!("handled above")
+                }
             }
         }
     }
