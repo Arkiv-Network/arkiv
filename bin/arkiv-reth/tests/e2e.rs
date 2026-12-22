@@ -2988,7 +2988,7 @@ async fn a_bad_arkiv_section_stops_the_node() {
         serde_json::json!({ "strategy": "sweep", "work_limit": 1 });
     let mut no_work_limit = genesis_json();
     no_work_limit["config"]["arkiv"] = arkiv_section("keccak-256");
-    no_work_limit["config"]["arkiv"]["purge"] = serde_json::json!({ "strategy": "creation_order" });
+    no_work_limit["config"]["arkiv"]["purge"] = serde_json::json!({ "strategy": "expiry_order" });
     for (genesis, expected) in [
         (genesis_json(), "no config.arkiv.golemdb"),
         (top_level, "no config.arkiv.golemdb"),
@@ -3001,7 +3001,7 @@ async fn a_bad_arkiv_section_stops_the_node() {
         (segments, "the node declares its own segments"),
         (
             unknown_strategy,
-            "unknown variant `sweep`, expected `creation_order`",
+            "unknown variant `sweep`, expected `expiry_order`",
         ),
         (no_work_limit, "missing field `work_limit`"),
     ] {

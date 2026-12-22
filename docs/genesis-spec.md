@@ -259,7 +259,7 @@ How the chain removes expired entities. Without the field, the purge step that r
   "config": {
     "arkiv": {
       "golemdb": { "…": "…" },
-      "purge": { "strategy": "creation_order", "work_limit": 170000 }
+      "purge": { "strategy": "expiry_order", "work_limit": 170000 }
     }
   }
 }
@@ -267,7 +267,7 @@ How the chain removes expired entities. Without the field, the purge step that r
 
 `strategy` names the rules the step follows: which expired entities it removes first, and how it decides when a block has done enough. The rules are in the node's code. The other fields are that strategy's own settings, so each strategy has its own.
 
-The only strategy today is `creation_order`. It takes the entities whose expiry block has come, as the parent block's state lists them, in the order they were created, skips any that the block's transactions already removed, and stops at the first one that does not fit the work left. What it did not get to waits for the next block. Finding the entities can read every expired entity still stored, so `creation_order` is for tests, not for production. The order is GolemDB's.
+The only strategy is `expiry_order`. It takes the entities whose expiry block has come in the parent block's state, the oldest expiry first and entities with the same expiry in the order they were created, skips any that the block's transactions already removed, and stops at the first one that does not fit the work left. What it did not get to waits for the next block. For every 100 entities it takes, the step reads every expired entity still stored, so a large backlog makes blocks slow: do not turn it on in production yet.
 
 `work_limit` is the most deletion work one block's step may do. Removing an entity counts as its deletion cost, `purge_cost`: 10,000, plus 5,000 for each indexed attribute, which is what the purge transaction pays for the same removal in gas. It is not block gas, and nobody pays for it.
 

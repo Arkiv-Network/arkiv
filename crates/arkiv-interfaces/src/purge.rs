@@ -8,9 +8,9 @@ use crate::store::{CompareOp, Filter, Predicate, Test, TypeId};
 /// to run the same one, so it never changes while the chain runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PurgeStrategy {
-    /// Removes expired entities in creation order. Only for tests: it can read
-    /// every expired entity stored.
-    CreationOrder {
+    /// Removes the oldest expiry first, and entities with the same expiry in
+    /// creation order. Finding them reads every expired entity stored.
+    ExpiryOrder {
         /// The most work per block, in [`purge_cost`](crate::gas::purge_cost)
         /// units, not block gas. An entity that costs more stops the purge
         /// there until something else removes it.

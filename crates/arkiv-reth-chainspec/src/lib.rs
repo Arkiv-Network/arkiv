@@ -81,11 +81,11 @@ struct ArkivConfig {
 #[derive(Clone, Copy, Deserialize)]
 #[serde(tag = "strategy", rename_all = "snake_case", deny_unknown_fields)]
 enum PurgeConfig {
-    CreationOrder { work_limit: u64 },
+    ExpiryOrder { work_limit: u64 },
 }
 
 /// Reads the purge setting from an object only. serde alone would also read a
-/// list such as `["creation_order", 170000]`, and `null` for an optional one.
+/// list such as `["expiry_order", 170000]`, and `null` for an optional one.
 fn purge<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<PurgeConfig>, D::Error> {
     struct Object;
     impl<'de> serde::de::Visitor<'de> for Object {
@@ -105,7 +105,7 @@ fn purge<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<PurgeConfig>, 
 impl From<PurgeConfig> for PurgeStrategy {
     fn from(config: PurgeConfig) -> Self {
         match config {
-            PurgeConfig::CreationOrder { work_limit } => Self::CreationOrder { work_limit },
+            PurgeConfig::ExpiryOrder { work_limit } => Self::ExpiryOrder { work_limit },
         }
     }
 }
@@ -853,7 +853,7 @@ mod tests {
 
     /// A purge setting with one thing changed from a valid one.
     fn purge_setting(edit: impl FnOnce(&mut Value)) -> Value {
-        let mut purge = json!({ "strategy": "creation_order", "work_limit": 50_000 });
+        let mut purge = json!({ "strategy": "expiry_order", "work_limit": 50_000 });
         edit(&mut purge);
         purge
     }
@@ -867,7 +867,7 @@ mod tests {
         on["purge"] = purge_setting(|_| {});
         assert_eq!(
             with_arkiv(on).unwrap().purge(),
-            Some(PurgeStrategy::CreationOrder { work_limit: 50_000 })
+            Some(PurgeStrategy::ExpiryOrder { work_limit: 50_000 })
         );
     }
 
@@ -884,7 +884,7 @@ mod tests {
         for (purge, expected) in [
             (
                 purge_setting(|purge| purge["strategy"] = json!("sweep")),
-                "unknown variant `sweep`, expected `creation_order`".to_owned(),
+                "unknown variant `sweep`, expected `expiry_order`".to_owned(),
             ),
             (without("strategy"), "missing field `strategy`".to_owned()),
             (
@@ -904,12 +904,12 @@ mod tests {
                 "invalid type: string \"50000\"".to_owned(),
             ),
             (
-                json!("creation_order"),
-                format!("invalid type: string \"creation_order\", {not_an_object}"),
+                json!("expiry_order"),
+                format!("invalid type: string \"expiry_order\", {not_an_object}"),
             ),
             (json!(null), format!("invalid type: null, {not_an_object}")),
             (
-                json!(["creation_order", 50_000]),
+                json!(["expiry_order", 50_000]),
                 format!("invalid type: sequence, {not_an_object}"),
             ),
         ] {

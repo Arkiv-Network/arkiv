@@ -37,7 +37,7 @@ fn genesis_with_purge(dir: &Path) -> PathBuf {
         serde_json::from_str(&std::fs::read_to_string(dev).expect("read the dev genesis"))
             .expect("parse the dev genesis");
     genesis["config"]["arkiv"]["purge"] = json!({
-        "strategy": "creation_order",
+        "strategy": "expiry_order",
         "work_limit": STEP_ENTITIES * purge_cost(0),
     });
     let path = dir.join("genesis.json");
