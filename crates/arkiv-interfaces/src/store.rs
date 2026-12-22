@@ -514,7 +514,8 @@ pub enum CellChange {
 pub enum ReadTarget {
     /// Reads through the branch's diff stack, then its origin.
     Branch(BranchId),
-    /// A historical point read, within the retention window.
+    /// A historical point read, within the retention window: one before it
+    /// is [`StoreError::Pruned`].
     Commit(CommitId),
 }
 
@@ -522,6 +523,10 @@ pub enum ReadTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompareOp {
     Eq,
+    /// Another value of the same type. Not the complement of `Eq`, which is a
+    /// [`Filter::Not`] over it: a record without the attribute, or with another
+    /// type there, does not match.
+    Neq,
     Lt,
     Lte,
     Gt,
@@ -534,7 +539,7 @@ impl CompareOp {
     /// Whether `class` admits this operation.
     pub const fn permitted_by(self, class: IndexClass) -> bool {
         match self {
-            Self::Eq => !matches!(class, IndexClass::None),
+            Self::Eq | Self::Neq => !matches!(class, IndexClass::None),
             Self::Lt | Self::Lte | Self::Gt | Self::Gte => class.supports_range(),
             Self::Prefix => class.supports_prefix(),
         }
@@ -762,7 +767,9 @@ pub enum StoreError {
     OutOfBudget {
         spent: CostUnits,
     },
-    /// A consumed or unknown [`BranchId`].
+    /// A consumed or unknown [`BranchId`], or a commit a read cannot target:
+    /// one after head, or, in a store that queries at its head only, a query
+    /// at any other.
     HandleInvalid,
     /// An optimistic-concurrency guard failed, or `commit`'s origin is no
     /// longer head, or `merge`'s parent moved.
@@ -774,6 +781,13 @@ pub enum StoreError {
     Conflict,
     /// No pricing model was explicitly configured for this store.
     PricingUnavailable,
+    /// The row or state was committed, but it is older than the store keeps.
+    ///
+    /// A store that prunes its history answers this for a read at a commit
+    /// before its retention window, and for a segment row read by ordinal, or
+    /// a commit's rows, from before it. A row read by key answers `None`
+    /// instead: the name is no longer bound.
+    Pruned,
     Internal,
 }
 
@@ -978,8 +992,10 @@ pub trait Store: core::fmt::Debug {
     /// are only legal *after* [`seal`](Self::seal): the roots are fixed by
     /// then, so a row provably cannot move one.
     ///
-    /// `key`, if given, must be unique within the segment; a duplicate is
-    /// [`StoreError::AlreadyExists`] and never overwrites a row.
+    /// `key`, if given, names the row. A row appended later under the same
+    /// key, on this branch or after a later commit, takes the name over: a
+    /// read by key finds the newest row, and the older one stays readable by
+    /// its ordinal.
     ///
     /// Default: [`StoreError::NotImplemented`].
     fn segment_append(
@@ -1030,6 +1046,9 @@ pub trait Store: core::fmt::Debug {
     }
 
     /// Read a committed row by position or by name. `None` if no such row.
+    ///
+    /// A row older than the store keeps is [`StoreError::Pruned`] by
+    /// position, and `None` by name.
     ///
     /// Default: [`StoreError::NotImplemented`].
     fn segment_get(
@@ -1108,14 +1127,16 @@ pub trait StoreExt: Store {
     /// cannot express. The store attaches no meaning to the tag; it only has
     /// to keep it consistent with retention trimming, which is why this lives
     /// store-side rather than in a host map that could disagree after a crash.
+    ///
+    /// A tag already in use moves to this commit, as a reused segment key
+    /// does.
     fn commit_tagged(&self, root: BranchId, tag: [u8; 32]) -> Result<CommitId, StoreError>;
 
     /// **\[ext R1\]** Resolve a tag back to its commit.
     ///
     /// A store may keep tags longer than state, as it keeps a commit's segment
-    /// rows: GolemDB answers for every commit but holds only the head's state.
-    /// A host that reads state at the commit checks [`retention`](Self::retention)
-    /// first.
+    /// rows. A read at a commit whose state is gone is [`StoreError::Pruned`],
+    /// so a host learns that a block is no longer kept from the read itself.
     fn commit_by_tag(&self, tag: [u8; 32]) -> Result<Option<CommitId>, StoreError>;
 
     /// **\[ext R1\]** The tag a commit was committed under, if it had one. Like
@@ -1155,14 +1176,6 @@ pub trait StoreExt: Store {
     /// there is otherwise no way to ask what commit `c` hashed to. Needed to
     /// validate a peer's block and to re-derive a historical root.
     fn commit_hash(&self, commit: CommitId) -> Result<[u8; 32], StoreError>;
-
-    /// **\[ext\]** The retention window, oldest first: the commits whose state
-    /// can still be read.
-    ///
-    /// A host must choose between a latest-state and a historical-state
-    /// provider per request; without this it discovers unavailability by
-    /// failing a read.
-    fn retention(&self) -> (CommitId, CommitId);
 
     /// **\[ext\]** Batched point read. reth's prewarm and parallel-execution
     /// paths issue many point reads per block; this is the cheapest
@@ -1362,10 +1375,6 @@ impl<T: StoreExt + ?Sized> StoreExt for alloc::sync::Arc<T> {
         (**self).commit_hash(commit)
     }
 
-    fn retention(&self) -> (CommitId, CommitId) {
-        (**self).retention()
-    }
-
     fn get_many(
         &self,
         target: ReadTarget,
@@ -1512,12 +1521,13 @@ impl Predicate {
 
 /// Compare a stored value against a predicate's operand.
 ///
-/// Equality and prefix work on the canonical bytes directly; ordering works on
+/// Equality, its negation and prefix work on the canonical bytes directly; ordering works on
 /// [`order_encoding`], which for signed types is not the same.
 fn compare(op: CompareOp, stored: &[u8], operand: &[u8], type_id: TypeId) -> bool {
     match op {
         CompareOp::Prefix => stored.starts_with(operand),
         CompareOp::Eq => stored == operand,
+        CompareOp::Neq => stored != operand,
         CompareOp::Lt | CompareOp::Lte | CompareOp::Gt | CompareOp::Gte => {
             let left = order_encoding(stored, type_id);
             let right = order_encoding(operand, type_id);
@@ -1526,7 +1536,9 @@ fn compare(op: CompareOp, stored: &[u8], operand: &[u8], type_id: TypeId) -> boo
                 CompareOp::Lte => left <= right,
                 CompareOp::Gt => left > right,
                 CompareOp::Gte => left >= right,
-                CompareOp::Eq | CompareOp::Prefix => unreachable!("handled above"),
+                CompareOp::Eq | CompareOp::Neq | CompareOp::Prefix => {
+                    unreachable!("handled above")
+                }
             }
         }
     }

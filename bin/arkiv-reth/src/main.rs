@@ -55,6 +55,7 @@ use tracing::info;
 
 /// An example for the error messages.
 const PATH_EXAMPLE: &str = "ARKIV_STORE_PATH=/var/lib/arkiv/golemdb";
+const ARKIV_STORE_HISTORY: &str = "ARKIV_STORE_HISTORY";
 
 /// Open the store Arkiv's state lives in. There is exactly one, and it holds
 /// every entity, the query index and the minting nonces.
@@ -93,13 +94,14 @@ fn expand_home(path: PathBuf) -> eyre::Result<PathBuf> {
 /// new.
 fn open_golemdb(directory: &Path, spec: &ArkivChainSpec) -> eyre::Result<HostStore> {
     let at = directory.display();
-    let history = match std::env::var("ARKIV_STORE_HISTORY") {
-        Err(std::env::VarError::NotPresent) => History::HeadOnly,
+    let history = match std::env::var(ARKIV_STORE_HISTORY) {
+        Err(std::env::VarError::NotPresent) => History::Archive,
         history => history
-            .map_err(|e| eyre::eyre!("ARKIV_STORE_HISTORY: {e}"))?
+            .map_err(|e| eyre::eyre!("{ARKIV_STORE_HISTORY}: {e}"))?
             .parse()?,
     };
     let config = golemdb_config(spec)?;
+    history.check(config.genesis.min_retention)?;
     let store = arkiv_golemdb::GolemDbStore::open(directory, &config, history.pruning_config())
         .map_err(|e| match e {
             arkiv_golemdb::OpenError::GenesisMismatch => eyre::eyre!(
@@ -173,15 +175,15 @@ fn golemdb_config(spec: &ArkivChainSpec) -> eyre::Result<arkiv_golemdb::GolemDbC
     })
 }
 
-/// How much history GolemDB keeps, as `ARKIV_STORE_HISTORY` names it.
+/// How much history GolemDB keeps, as `ARKIV_STORE_HISTORY` names it. It
+/// covers blocks, transactions and receipts as well as state: GolemDB keeps
+/// them as long as their commit's history, and a node serves no block older.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum History {
     /// That many past blocks besides the head.
     Blocks(u64),
-    /// Every block.
+    /// Every block; the default.
     Archive,
-    /// Only the head; the default.
-    HeadOnly,
 }
 
 impl std::str::FromStr for History {
@@ -190,11 +192,9 @@ impl std::str::FromStr for History {
     fn from_str(history: &str) -> eyre::Result<Self> {
         Ok(match history {
             "archive" => Self::Archive,
-            "head-only" => Self::HeadOnly,
             n => Self::Blocks(n.parse().map_err(|_| {
                 eyre::eyre!(
-                    "ARKIV_STORE_HISTORY={history}: use an integer number of blocks, 'archive' \
-                     or 'head-only'"
+                    "{ARKIV_STORE_HISTORY}={history}: use 'archive' or an integer number of blocks"
                 )
             })?),
         })
@@ -207,8 +207,22 @@ impl History {
         match self {
             Self::Blocks(window) => Some(arkiv_golemdb::PruningConfig::new(window)),
             Self::Archive => None,
-            Self::HeadOnly => Some(arkiv_golemdb::PruningConfig::new(0)),
         }
+    }
+
+    /// Refuse fewer blocks than the chain's genesis requires every node to
+    /// keep. GolemDB refuses it too, without naming the setting.
+    fn check(self, min_retention: u64) -> eyre::Result<()> {
+        match self {
+            Self::Blocks(window) => eyre::ensure!(
+                window >= min_retention,
+                "{ARKIV_STORE_HISTORY}={window}: this chain keeps at least {min_retention} \
+                 blocks (config.arkiv.golemdb.min_retention in its genesis file); use that many \
+                 or more, or 'archive'"
+            ),
+            Self::Archive => {}
+        }
+        Ok(())
     }
 }
 
@@ -500,8 +514,8 @@ mod tests {
         golemdb
     }
 
-    /// `archive` keeps every commit, `head-only` and `0` the head alone, and a
-    /// number that many blocks besides; anything else is refused.
+    /// `archive` keeps every commit, and a number that many blocks besides
+    /// the head; anything else is refused.
     #[test]
     fn history_names_the_pruning_window() {
         let window = |history: &str| {
@@ -509,16 +523,25 @@ mod tests {
             history.pruning_config().map(|p| p.window())
         };
         assert_eq!(window("archive"), None);
-        assert_eq!(window("head-only"), Some(0));
         assert_eq!(window("0"), Some(0));
         assert_eq!(window("100"), Some(100));
-        for wrong in ["-1", "", "abc"] {
+        for wrong in ["-1", "", "abc", "head-only"] {
             let error = wrong.parse::<History>().unwrap_err().to_string();
             assert!(
-                error.contains("use an integer number of blocks"),
+                error.contains("use 'archive' or an integer number of blocks"),
                 "{wrong}: {error}"
             );
         }
+    }
+
+    /// A window below the genesis minimum is refused, naming the setting;
+    /// the minimum itself, and archive, are not.
+    #[test]
+    fn history_keeps_the_chains_minimum() {
+        let error = History::Blocks(255).check(256).unwrap_err().to_string();
+        assert!(error.contains("ARKIV_STORE_HISTORY=255"), "{error}");
+        assert!(History::Blocks(256).check(256).is_ok());
+        assert!(History::Archive.check(256).is_ok());
     }
 
     /// GolemDB has no settings of its own: they come from the genesis file.

@@ -3,11 +3,13 @@
 //! It translates; what GolemDB lacks is [`StoreError::NotImplemented`], with
 //! two placeholders: record versions are always 0 and `branch_hash` is a
 //! constant. Once another branch commits, an older branch is dead: the adapter
-//! reports it and never retries or rebases it. Reads are at the head only, as
-//! GolemDB keeps no history yet. Segments, the append-only rows of blocks,
-//! transactions and receipts, are GolemDB immutable data; so are commit tags,
-//! in a segment of the adapter's own, `commit_tags`. A row's ordinal by its
-//! key, and a commit's range of ordinals, are not implemented yet.
+//! reports it and never retries or rebases it. A record reads at any commit
+//! in the history window, but queries and counts run at the head only.
+//! Segments, the append-only rows of blocks, transactions and receipts, are
+//! GolemDB immutable data; so are commit tags, in a segment of the adapter's
+//! own, `commit_tags`. Their rows last as long as their commit's history: a
+//! store that prunes drops them with it. A row's ordinal by its key, and a
+//! commit's range of ordinals, are not implemented yet.
 //!
 //! A commit is durable once it returns; a branch not yet committed is lost
 //! when the store closes or the process dies. Dropping the last clone closes
@@ -15,7 +17,8 @@
 //!
 //! `head` panics if it cannot read the head. A full disk or database, and any
 //! other I/O failure, is `Internal`, which callers must treat as fatal. A stale
-//! branch or commit is `HandleInvalid`.
+//! branch or commit is `HandleInvalid`, and a commit older than the history
+//! GolemDB keeps is `Pruned`.
 
 mod convert;
 mod reader_slots;
@@ -126,7 +129,9 @@ impl core::fmt::Debug for GolemDbStore {
 impl GolemDbStore {
     /// Open `directory`, creating it with `config` if it is new. Only one
     /// process may open a directory. `pruning` is how many past commits to
-    /// keep, `None` all; it may change between opens.
+    /// keep, `None` all; it may change between opens. It covers segment rows
+    /// and commit tags as well as state: GolemDB keeps them as long as their
+    /// commit's history.
     ///
     /// A read that finds every MDBX reader slot held waits for one.
     pub fn open(
@@ -151,9 +156,8 @@ impl GolemDbStore {
             open = open.with_pruning(pruning);
         }
         let store = ReaderSlots::new(MdbxStore::open(directory)?, reader_slots);
-        let database = golemdb::Database::from_store(store, &open)?;
         Ok(Self {
-            database,
+            database: golemdb::Database::from_store(store, &open)?,
             _memory_directory: None,
         })
     }
@@ -165,9 +169,8 @@ impl GolemDbStore {
         let config = config
             .open_config()?
             .with_immutable_data_directory(directory.path());
-        let database = golemdb::Database::from_store(golemdb_storage::MemoryStore::new(), &config)?;
         Ok(Self {
-            database,
+            database: golemdb::Database::from_store(golemdb_storage::MemoryStore::new(), &config)?,
             _memory_directory: Some(directory),
         })
     }
@@ -568,9 +571,9 @@ impl Store for GolemDbStore {
     }
 }
 
-/// Tags and roots stay for every commit, though state reads at the head only:
-/// the retention window is the head alone, so a tag found for an older commit
-/// does not make its state readable. GolemDB keeps no changesets.
+/// Tags and roots stay as long as their commit's history, which is the
+/// retention window: a record reads at any commit in it, though queries and
+/// counts run at the head alone. GolemDB keeps no changesets.
 impl StoreExt for GolemDbStore {
     fn commit_tagged(&self, root: BranchId, tag: [u8; 32]) -> Result<CommitId, StoreError> {
         self.commit_with_tag(root, Some(tag))
@@ -614,11 +617,6 @@ impl StoreExt for GolemDbStore {
         self.tag_row(commit)?
             .map(|row| row.state_root)
             .ok_or(StoreError::NotFound)
-    }
-
-    fn retention(&self) -> (CommitId, CommitId) {
-        let head = self.head();
-        (head, head)
     }
 
     fn get_many(

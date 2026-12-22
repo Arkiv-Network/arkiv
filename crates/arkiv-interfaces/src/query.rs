@@ -20,17 +20,18 @@ use crate::entity::{AttributeType, AttributeValue};
 /// The host gets this for free — the type is mixed into the index key — but it is
 /// the language's rule, not an implementation detail.
 ///
-/// There is deliberately **no `!=` variant**. Value-negation restricted to
-/// "attribute is set with this type, and differs" is
-/// [`Exists`](Self::Exists) minus an [`Eq`](Self::Eq), which the language has
-/// no single operator for; `NOT (attr = value)` gives the wider complement
-/// explicitly.
+/// `attr != value` is such a leaf too, [`Neq`](Self::Neq), and so not the
+/// complement of [`Eq`](Self::Eq): `NOT (attr = value)` is, and also matches
+/// entities without the attribute or with another type there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Query {
     /// Matches every live entity (`*`).
     All,
     /// Matches entities whose `key` equals `value`.
     Eq { key: AnnotKey, value: AnnotVal },
+    /// Matches entities whose `key` holds a value of `value`'s type other than
+    /// `value` — the `!=` operator.
+    Neq { key: AnnotKey, value: AnnotVal },
     /// Matches entities whose `key` is greater than `value`.
     Gt { key: AnnotKey, value: AnnotVal },
     /// Matches entities whose `key` is greater than or equal to `value`.

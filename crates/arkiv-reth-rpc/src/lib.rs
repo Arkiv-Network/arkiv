@@ -45,6 +45,10 @@ const NOT_RETAINED: &str = "state for this block is not retained";
 /// Why the tip cannot be read: its state will not reach the store.
 const NOT_COMMITTED: &str = "state for this block is not committed";
 
+/// Why a past block the store keeps cannot be queried: GolemDB reads an entity
+/// at a past block, but runs queries and counts at its head only.
+const HEAD_ONLY: &str = "queries and counts run at the chain head only";
+
 /// How many `arkiv_*` reads run at once unless the node is told otherwise.
 /// Each read holds one GolemDB read slot at a time. The node shares a fixed
 /// number of slots, block import included, and with none left every read waits.
@@ -186,6 +190,17 @@ where
     .map_err(|e| internal_error(format!("task join: {e}")))?
 }
 
+/// The block a read answers for, resolved: see [`resolve_at`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Resolved {
+    /// The block's number.
+    number: BlockNumber,
+    /// The chain tip's number when the block was resolved.
+    tip: BlockNumber,
+    /// The store commit that holds the block's state.
+    commit: CommitId,
+}
+
 /// The block a read answers for and the store commit that holds its state:
 /// the tip when `block` is `None`, else that block.
 ///
@@ -201,7 +216,7 @@ fn resolve_at<Provider>(
     store: &HostStore,
     seals: &BlockSeals,
     block: Option<u64>,
-) -> Result<(BlockNumber, CommitId), ErrorObjectOwned>
+) -> Result<Resolved, ErrorObjectOwned>
 where
     Provider: BlockNumReader,
 {
@@ -225,7 +240,11 @@ where
             }
         };
         return match seals.wait_for_commit(store, head.best_hash.0, is_head) {
-            Ok(commit) => Ok((number, commit)),
+            Ok(commit) => Ok(Resolved {
+                number,
+                tip,
+                commit,
+            }),
             Err(CommitWaitError::NotComing(_)) => Err(match lookup_failure.take() {
                 Some(error) => internal_error(format!("chain_info: {error:?}")),
                 None => block_unavailable(number, tip, NOT_COMMITTED),
@@ -239,22 +258,41 @@ where
         .block_hash(number)
         .map_err(|e| internal_error(format!("block_hash({number}): {e:?}")))?
         .ok_or_else(|| block_unavailable(number, tip, "no header for this block"))?;
-    // A store may still find a block's commit after dropping its state:
-    // GolemDB keeps only the head's.
+    // GolemDB drops a block's tag with its state. A store that keeps tags
+    // longer says so when the read runs: see `read_at`.
     let commit = store
         .commit_by_tag(hash.0)
         .map_err(|e| internal_error(format!("resolve commit for block {number}: {e:?}")))?
-        .filter(|&commit| commit >= store.retention().0)
         .ok_or_else(|| block_unavailable(number, tip, NOT_RETAINED))?;
-    Ok((number, commit))
+    Ok(Resolved {
+        number,
+        tip,
+        commit,
+    })
 }
 
 /// Why a read at a commit failed.
 enum ReadFailure {
-    /// The store dropped the commit's state before the read ran.
-    StateDropped,
+    /// The store no longer keeps the commit's state.
+    NotRetained,
+    /// The store keeps the commit but cannot read at it: GolemDB runs a query
+    /// or count at its head only, and the commit is not the head, or no
+    /// longer is.
+    NotHead,
     /// Any other failure, as the caller will see it.
     Other(ErrorObjectOwned),
+}
+
+impl ReadFailure {
+    /// The error a caller sees for a read at block `number` that failed, with
+    /// the chain at `tip`.
+    fn into_error(self, number: BlockNumber, tip: BlockNumber) -> ErrorObjectOwned {
+        match self {
+            Self::NotRetained => block_unavailable(number, tip, NOT_RETAINED),
+            Self::NotHead => block_unavailable(number, tip, HEAD_ONLY),
+            Self::Other(error) => error,
+        }
+    }
 }
 
 impl From<ErrorObjectOwned> for ReadFailure {
@@ -266,32 +304,42 @@ impl From<ErrorObjectOwned> for ReadFailure {
 /// A store read's failure, with `context` naming the read.
 fn store_failure(context: &'static str) -> impl FnOnce(ReadError) -> ReadFailure {
     move |error| match error {
-        ReadError::Store(StoreError::HandleInvalid) => ReadFailure::StateDropped,
+        ReadError::Store(StoreError::Pruned) => ReadFailure::NotRetained,
+        ReadError::Store(StoreError::HandleInvalid) => ReadFailure::NotHead,
         error => ReadFailure::Other(internal_error(format!("{context}: {error}"))),
     }
 }
 
 /// Run `read` at the block and commit `resolve` finds.
 ///
-/// A store that keeps only the head's state, as GolemDB does, drops a commit
-/// when the next one lands, which can happen between finding the commit and
-/// reading it. The read then runs once more on a fresh `resolve`: a read at the
-/// tip moves to the new tip, and a past block is refused as not retained.
+/// The store says why a read fails, so nothing is checked first. A commit it
+/// no longer keeps is refused as not retained. One it cannot read at may have
+/// gone stale between finding it and reading it: GolemDB runs a query or count
+/// at its head only, so a block landing in between stales it. The read then
+/// runs once more on a fresh `resolve`: a read at the tip moves to the new tip,
+/// and a past block that fails again is one the store answers at its head only.
 fn read_at<T>(
-    resolve: impl Fn() -> Result<(BlockNumber, CommitId), ErrorObjectOwned>,
+    resolve: impl Fn() -> Result<Resolved, ErrorObjectOwned>,
     read: impl Fn(BlockNumber, CommitId) -> Result<T, ReadFailure>,
 ) -> Result<T, ErrorObjectOwned> {
-    let (number, commit) = resolve()?;
+    let Resolved {
+        number,
+        tip,
+        commit,
+    } = resolve()?;
     match read(number, commit) {
         Ok(value) => return Ok(value),
-        Err(ReadFailure::Other(error)) => return Err(error),
-        Err(ReadFailure::StateDropped) => {}
+        Err(ReadFailure::NotHead) => {}
+        Err(failure @ (ReadFailure::NotRetained | ReadFailure::Other(_))) => {
+            return Err(failure.into_error(number, tip));
+        }
     }
-    let (number, commit) = resolve()?;
-    read(number, commit).map_err(|error| match error {
-        ReadFailure::StateDropped => block_unavailable(number, number, NOT_RETAINED),
-        ReadFailure::Other(error) => error,
-    })
+    let Resolved {
+        number,
+        tip,
+        commit,
+    } = resolve()?;
+    read(number, commit).map_err(|failure| failure.into_error(number, tip))
 }
 
 /// The rule: an entity is live at `block` while its expiry block is still ahead.
@@ -529,29 +577,74 @@ mod tests {
 
     /// Finds block `first` and its commit, then the next block on each call, as
     /// a chain that moves on between calls would.
-    fn tip_from(first: u64) -> impl Fn() -> Result<(BlockNumber, CommitId), ErrorObjectOwned> {
+    fn tip_from(first: u64) -> impl Fn() -> Result<Resolved, ErrorObjectOwned> {
         let next = Cell::new(first);
         move || {
             let number = next.replace(next.get() + 1);
-            Ok((number, CommitId(number)))
+            Ok(Resolved {
+                number,
+                tip: number,
+                commit: CommitId(number),
+            })
         }
+    }
+
+    /// Finds block 5 on a chain whose tip is block 9, on every call.
+    fn past_block() -> Result<Resolved, ErrorObjectOwned> {
+        Ok(Resolved {
+            number: 5,
+            tip: 9,
+            commit: CommitId(5),
+        })
+    }
+
+    /// The `requested` and `latest` blocks a refusal names.
+    fn named_blocks(error: &ErrorObjectOwned) -> (u64, u64) {
+        let data: serde_json::Value =
+            serde_json::from_str(error.data().expect("the refusal has data").get()).unwrap();
+        (
+            data["requested"].as_u64().unwrap(),
+            data["latest"].as_u64().unwrap(),
+        )
     }
 
     /// A read that lost its commit to the next block runs again at that block.
     #[test]
     fn a_lost_commit_is_read_again_at_the_new_tip() {
         let read = read_at(tip_from(5), |number, commit| match commit {
-            CommitId(5) => Err(ReadFailure::StateDropped),
+            CommitId(5) => Err(ReadFailure::NotHead),
             _ => Ok((number, commit)),
         });
         assert_eq!(read.unwrap(), (6, CommitId(6)));
     }
 
-    /// A commit lost on both tries is refused as not retained, not as internal.
+    /// A commit the store no longer keeps is refused as not retained, not as
+    /// internal, and without a second try. The refusal names the block asked
+    /// for and the chain's tip.
     #[test]
-    fn a_commit_lost_twice_is_not_retained() {
-        let read = read_at(tip_from(5), |_, _| Err::<(), _>(ReadFailure::StateDropped));
-        assert_eq!(read.unwrap_err().code(), rpc_error_codes::BLOCK_UNAVAILABLE);
+    fn a_commit_no_longer_kept_is_not_retained() {
+        let tries = Cell::new(0);
+        let read = read_at(past_block, |_, _| {
+            tries.set(tries.get() + 1);
+            Err::<(), _>(ReadFailure::NotRetained)
+        });
+        let error = read.unwrap_err();
+        assert_eq!(error.code(), rpc_error_codes::BLOCK_UNAVAILABLE);
+        assert!(error.message().contains(NOT_RETAINED), "{error:?}");
+        assert_eq!(named_blocks(&error), (5, 9));
+        assert_eq!(tries.get(), 1);
+    }
+
+    /// A commit the store keeps but cannot read at on both tries is one the
+    /// store reads at its head only, as GolemDB runs queries. The refusal
+    /// names the block asked for and the chain's tip.
+    #[test]
+    fn a_kept_commit_unreadable_twice_is_read_at_the_head_only() {
+        let read = read_at(past_block, |_, _| Err::<(), _>(ReadFailure::NotHead));
+        let error = read.unwrap_err();
+        assert_eq!(error.code(), rpc_error_codes::BLOCK_UNAVAILABLE);
+        assert!(error.message().contains(HEAD_ONLY), "{error:?}");
+        assert_eq!(named_blocks(&error), (5, 9));
     }
 
     /// Any other failure reaches the caller as it is, without a second try.
@@ -566,13 +659,23 @@ mod tests {
         assert_eq!(tries.get(), 1);
     }
 
-    /// Only a stale handle means the store dropped the commit's state.
+    /// A pruned commit is one the store no longer keeps, and a stale handle
+    /// one it cannot read at; anything else is the caller's error as it is.
     #[test]
-    fn only_a_stale_handle_means_the_state_was_dropped() {
-        let dropped = store_failure("get entity")(ReadError::Store(StoreError::HandleInvalid));
-        assert!(matches!(dropped, ReadFailure::StateDropped));
-        let other = store_failure("get entity")(ReadError::Store(StoreError::NotFound));
-        assert!(matches!(other, ReadFailure::Other(_)));
+    fn store_failures_say_why_a_commit_cannot_be_read() {
+        let failure = |error| store_failure("get entity")(ReadError::Store(error));
+        assert!(matches!(
+            failure(StoreError::Pruned),
+            ReadFailure::NotRetained
+        ));
+        assert!(matches!(
+            failure(StoreError::HandleInvalid),
+            ReadFailure::NotHead
+        ));
+        assert!(matches!(
+            failure(StoreError::NotFound),
+            ReadFailure::Other(_)
+        ));
     }
 
     /// No more reads run at once than there are permits; the rest wait their turn.
@@ -695,6 +798,7 @@ mod tests {
                     max_cells: MAX_RECORD_CELLS as u64,
                     max_indexed_cells: MAX_RECORD_INDEXED_CELLS as u64,
                 },
+                0,
                 None,
                 arkiv_golemdb::PricingConfig::zero(),
             ),

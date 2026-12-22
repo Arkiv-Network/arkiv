@@ -18,6 +18,7 @@
 //!
 //! [`BlockchainProvider`]: reth_provider::providers::BlockchainProvider
 
+mod blocks;
 pub mod state;
 pub mod state_root;
 
@@ -374,7 +375,7 @@ impl<N: ProviderNodeTypes> BlockHashReader for ArkivProvider<N> {
     /// From the `blocks` segment by ordinal, falling back to reth.
     ///
     /// This is the keystone of the height side of the tier: `header_by_number`,
-    /// `sealed_header`, `block_hash_of` and `commit_of_number` all ask it for
+    /// `sealed_header`, `block_hash_of` and `numbered_block_state` all ask it for
     /// the hash they then look a block up by, so they follow it across without
     /// changing.
     ///
@@ -1036,40 +1037,32 @@ impl<N: ProviderNodeTypes> ChainSpecProvider for ArkivProvider<N> {
 
 impl<N: ProviderNodeTypes> ArkivProvider<N> {
     /// A state provider whose accounts come from the store at `commit`.
-    fn state_provider(&self, commit: CommitId) -> ArkivStateProvider {
-        ArkivStateProvider::new(
-            self.store.clone(),
-            GolemAccounts::new(self.store.clone(), commit),
-            Arc::clone(&self.blocks_base),
-        )
-    }
-
-    /// One block's state: accounts as the store held them at `commit`.
-    fn with_accounts(&self, commit: CommitId) -> ProviderResult<StateProviderBox> {
-        Ok(Box::new(self.state_provider(commit)))
-    }
-
     /// The latest state, which is at `commit` now. If a block is committed
     /// before an account read, the read moves to the new commit.
     fn latest_state(&self, commit: CommitId) -> ProviderResult<StateProviderBox> {
-        Ok(Box::new(self.state_provider(commit).following_head()))
+        Ok(Box::new(ArkivStateProvider::latest(
+            self.store.clone(),
+            GolemAccounts::new(self.store.clone(), commit),
+            Arc::clone(&self.blocks_base),
+        )))
     }
 
-    /// A state view at `commit`, which [`commit_of`](Self::commit_of) has
-    /// already established is the store's head.
+    /// One block's state: accounts as the store held them at the commit
+    /// [`commit_of`](Self::commit_of) finds for `hash`.
     ///
-    /// The inner view is reth's *latest*, not one addressed by block. Asking
-    /// reth by hash or number cannot work any more: with our own persistence
-    /// service the chain is never written to reth's database, and once a block
-    /// has been acknowledged as durable the engine drops it from memory too --
-    /// so `state_by_block_hash` finds it in neither place and reports
+    /// The store answers it, not reth: with our own persistence service the
+    /// chain is never written to reth's database, and once a block has been
+    /// acknowledged as durable the engine drops it from memory too -- so
+    /// reth's `state_by_block_hash` finds it in neither place and reports
     /// `StateForHashNotFound` for a block the store holds perfectly well.
-    ///
-    /// Latest is the right view rather than a substitute for one: a commit
-    /// that is not the head is already refused, so the only block this can be
-    /// asked about is the one at the head, whose state *is* the latest state.
-    fn state_at_commit(&self, commit: CommitId) -> ProviderResult<StateProviderBox> {
-        self.with_accounts(commit)
+    fn block_state(&self, hash: BlockHash) -> ProviderResult<StateProviderBox> {
+        let commit = self.commit_of(hash)?;
+        Ok(Box::new(ArkivStateProvider::at_block(
+            self.store.clone(),
+            GolemAccounts::new(self.store.clone(), commit),
+            hash,
+            Arc::clone(&self.blocks_base),
+        )))
     }
 
     /// The commit a block hash names, through the commit's host tag.
@@ -1079,30 +1072,18 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
     /// never adopted, and answering "every account is absent" would be a
     /// confident lie about a block we simply cannot see.
     ///
-    /// # Only the head commit can be read
-    ///
-    /// A commit that resolves to anything other than the store's head is
-    /// refused. GolemDB serves reads at its current head only — reading at a
-    /// past commit is not supported and is not planned (#145) — so a provider
-    /// built on an older commit would silently answer from head while claiming
-    /// to speak for an earlier block. That is the one failure mode worth
-    /// refusing loudly: a wrong balance is indistinguishable from a right one.
-    ///
-    /// This is what makes a live Arkiv node a non-archive node. State history
-    /// still exists in the store and is reachable by rewinding a *copy*, which
-    /// is a one-way operation and so cannot be done by a node serving traffic.
+    /// GolemDB drops a block's tag with its state, so the commit found is one
+    /// it still keeps. If it stops keeping it before a read, the read is
+    /// refused the same way: see [`ArkivStateProvider::at_block`].
     fn commit_of(&self, hash: BlockHash) -> ProviderResult<CommitId> {
-        let commit = self
-            .store
+        self.store
             .commit_by_tag(hash.0)
             .map_err(|e| {
                 ProviderError::other(std::io::Error::other(format!(
                     "golemdb commit_by_tag: {e:?}"
                 )))
             })?
-            .map_or_else(|| self.unadopted(hash), Ok)?;
-        head_only(commit, self.store.head())?;
-        Ok(commit)
+            .map_or_else(|| self.unadopted(hash), Ok)
     }
 
     /// The commit to serve for a block the store has not tagged.
@@ -1123,7 +1104,7 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
     /// `eth_call` with state from an arbitrary distance back, which is the
     /// one failure worth being loud about: a wrong balance reads exactly like
     /// a right one. A block *behind* the store's head is refused for the same
-    /// reason -- that is history this node does not keep.
+    /// reason: its tag is gone, so its state is older than the store keeps.
     fn unadopted(&self, hash: BlockHash) -> ProviderResult<CommitId> {
         if self.inner.chain_info()?.best_hash == hash {
             return self.tip_commit();
@@ -1134,8 +1115,11 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
         };
         let adopted = self.store_head_block()?;
         let next = adopted.map_or(0, |block| block + 1);
-        if number <= next {
+        if number == next {
             return Ok(self.store.head());
+        }
+        if number < next {
+            return Err(ProviderError::StateForHashNotFound(hash));
         }
         tracing::warn!(
             target: "arkiv-reth",
@@ -1147,13 +1131,13 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
         Err(ProviderError::StateForHashNotFound(hash))
     }
 
-    /// The commit a block number names: reth's hash for that number, then the
+    /// One block's state by number: reth's hash for that number, then the
     /// tag. Never `commit = number + anything` — see [`state`](crate::state).
-    fn commit_of_number(&self, number: BlockNumber) -> ProviderResult<CommitId> {
+    fn numbered_block_state(&self, number: BlockNumber) -> ProviderResult<StateProviderBox> {
         let hash = self
             .block_hash(number)?
             .ok_or(ProviderError::HeaderNotFound(number.into()))?;
-        self.commit_of(hash)
+        self.block_state(hash)
     }
 
     /// The stored block a hash names, from the `blocks` segment.
@@ -1401,39 +1385,19 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
         })
     }
 
-    /// The `blocks` row at `ordinal`, or `None` past the end of the segment.
+    /// The `blocks` row at `ordinal`, or `None` past the end of the segment
+    /// or before the oldest row the store keeps.
     fn block_row_at(&self, ordinal: SegmentOrdinal) -> ProviderResult<Option<SegmentRow>> {
-        self.store
-            .segment_get(segments::BLOCKS, SegmentAddress::Ordinal(ordinal))
-            .map_err(|e| {
-                ProviderError::other(std::io::Error::other(format!(
-                    "golemdb segment_get(blocks, #{ordinal}): {e:?}"
-                )))
-            })
+        blocks::block_row(&self.store, ordinal)
     }
 
-    /// The block number of the `blocks` segment's first row.
-    ///
-    /// One row is appended per committed block and ordinals are dense, so a
-    /// height is `ordinal + base` and an ordinal is `height - base`. The base
-    /// is not necessarily genesis or one: a node that began appending partway
-    /// through a chain has its own first block sitting at ordinal 0, and every
-    /// block before it exists only in reth's database.
-    ///
-    /// Read once and kept, because ordinal 0 cannot change — a row provably
-    /// cannot move, which is why appends require a sealed branch. An empty
-    /// segment answers `None` and is not cached, so the first block to arrive
-    /// sets the base.
+    /// The block number of the `blocks` segment's first row, so a height is
+    /// `ordinal + base`; see [`blocks`]. Every block before it exists only in
+    /// reth's database.
     fn blocks_base(&self) -> ProviderResult<Option<BlockNumber>> {
-        if let Some(base) = self.blocks_base.get() {
-            return Ok(Some(*base));
-        }
-        let Some(row) = self.block_row_at(0)? else {
-            return Ok(None);
-        };
-        let base = Self::header_of_row(&row)?.number();
-        let _ = self.blocks_base.set(base);
-        Ok(Some(base))
+        blocks::blocks_base(&self.store, &self.blocks_base, |row| {
+            Ok(Self::header_of_row(row)?.number())
+        })
     }
 
     /// The block number the store's head commit holds, if it holds one.
@@ -1581,10 +1545,9 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
 /// Refuse a backwards-looking read, naming the method and the block asked for.
 fn no_history(method: &str, block: BlockNumber) -> ProviderError {
     ProviderError::other(std::io::Error::other(format!(
-        "arkiv has no state history: {method} asked for block {block}. Changesets record what \
-         state held before a block, and GolemDB cannot read at a past commit, so a live node \
-         cannot answer (see #145). The past is reachable by rewinding a copy, which is one-way \
-         and therefore an archive node's job, not a serving node's."
+        "arkiv keeps no changesets: {method} asked for block {block}. Changesets record what \
+         state held before a block, and GolemDB keeps none: it reads a past block's state, but \
+         not what the block changed (see #145)."
     )))
 }
 
@@ -1596,21 +1559,6 @@ fn no_history_range(method: &str, range: &impl RangeBounds<BlockNumber>) -> Prov
         core::ops::Bound::Unbounded => 0,
     };
     no_history(method, first)
-}
-
-/// Refuse a commit that is not the store's head — see [`ArkivProvider::commit_of`].
-///
-/// A free function rather than a method so it can be tested without standing up
-/// a whole `BlockchainProvider`; it needs nothing but the two numbers.
-fn head_only(commit: CommitId, head: CommitId) -> ProviderResult<()> {
-    if commit == head {
-        return Ok(());
-    }
-    Err(ProviderError::other(std::io::Error::other(format!(
-        "arkiv serves state at the chain head only: asked for commit {}, head is {}. GolemDB \
-         cannot read at a past commit, so a live node has no historical state view (see #145).",
-        commit.0, head.0
-    ))))
 }
 
 #[cfg(test)]
@@ -1642,33 +1590,6 @@ mod tx_bounds_tests {
     }
 }
 
-#[cfg(test)]
-mod head_only_tests {
-    use super::head_only;
-    use arkiv_interfaces::store::CommitId;
-
-    #[test]
-    fn the_head_commit_is_served() {
-        assert!(head_only(CommitId(7), CommitId(7)).is_ok());
-    }
-
-    #[test]
-    fn an_older_commit_is_refused_rather_than_answered_from_head() {
-        // The whole point: without this the provider would read at head and
-        // present the answer as block 6's state.
-        let err = head_only(CommitId(6), CommitId(7)).unwrap_err();
-        assert!(
-            err.to_string().contains("chain head only"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn a_future_commit_is_refused_too() {
-        assert!(head_only(CommitId(8), CommitId(7)).is_err());
-    }
-}
-
 impl<N: ProviderNodeTypes> StateProviderFactory for ArkivProvider<N> {
     type Primitives = N::Primitives;
 
@@ -1693,7 +1614,7 @@ impl<N: ProviderNodeTypes> StateProviderFactory for ArkivProvider<N> {
         number_or_tag: BlockNumberOrTag,
     ) -> ProviderResult<StateProviderBox> {
         match number_or_tag {
-            BlockNumberOrTag::Number(number) => self.with_accounts(self.commit_of_number(number)?),
+            BlockNumberOrTag::Number(number) => self.numbered_block_state(number),
             // Every other tag resolves to a block the node considers current.
             // Arkiv commits only blocks it will not reorg, so latest, safe and
             // finalized are all reth's head, once committed.
@@ -1705,17 +1626,17 @@ impl<N: ProviderNodeTypes> StateProviderFactory for ArkivProvider<N> {
         &self,
         block_number: BlockNumber,
     ) -> ProviderResult<StateProviderBox> {
-        self.state_at_commit(self.commit_of_number(block_number)?)
+        self.numbered_block_state(block_number)
     }
 
     fn history_by_block_hash(&self, block_hash: BlockHash) -> ProviderResult<StateProviderBox> {
-        self.state_at_commit(self.commit_of(block_hash)?)
+        self.block_state(block_hash)
     }
 
     fn state_by_block_hash(&self, hash: BlockHash) -> ProviderResult<StateProviderBox> {
         // reth's head, which reth resolves `latest` to before it gets here,
         // waits for its commit in `commit_of`.
-        self.state_at_commit(self.commit_of(hash)?)
+        self.block_state(hash)
     }
 
     fn pending(&self) -> ProviderResult<StateProviderBox> {
@@ -1790,25 +1711,18 @@ impl<N: ProviderNodeTypes> PersistedBlockSubscriptions for ArkivProvider<N> {
     }
 }
 
-/// Changesets are a history mechanism, and a live Arkiv node has no history.
+/// Changesets are a history mechanism GolemDB does not keep.
 ///
 /// A changeset records what an account or slot held *before* a block, so that
-/// state can be walked backwards. That is the one thing GolemDB does not
-/// offer: it serves its current head, reading at a past commit is not
-/// supported and not planned, and the only route to an earlier state is
-/// rewinding a copy, which is one-way and so impossible on a node serving
-/// traffic (#145).
+/// state can be walked backwards. GolemDB reads a record at any commit in its
+/// history window, which is how a past block's state is served, but it keeps
+/// no record of what each commit changed (#145).
 ///
 /// reth's own changesets still exist today and would answer. They stop
 /// existing when its database goes, at the end of step 6, and a read that
 /// works until then and silently returns nothing afterwards is worse than one
-/// that refuses from the start. So these refuse now, loudly, for the same
-/// reason [`head_only`] refuses a past commit: this is the failure mode where
-/// a wrong answer is indistinguishable from a right one.
-///
-/// This is what makes a live node a non-archive node, which is a decision
-/// already taken in #145 — serve the present, and stand up an archive node
-/// from a rewound copy when a customer needs the past.
+/// that refuses from the start. So these refuse now, loudly: this is the
+/// failure mode where a wrong answer is indistinguishable from a right one.
 impl<N: ProviderNodeTypes> StorageChangeSetReader for ArkivProvider<N> {
     fn storage_changeset(
         &self,
@@ -1868,14 +1782,11 @@ impl<N: ProviderNodeTypes> StateReader for ArkivProvider<N> {
     ///
     /// The receipts half of the outcome is in the tier, but the bundle state —
     /// what every touched account and slot became — is not, for the same
-    /// reason changesets are not (#175): GolemDB serves its head, and the
-    /// changes a past block made are not recoverable from it.
+    /// reason changesets are not (#175): GolemDB keeps no record of the
+    /// changes a past block made.
     ///
     /// reth's one caller is the engine's `canonical_block_by_hash`, for a
-    /// block no longer in memory, and that path already cannot succeed: its
-    /// next step asks `state_by_block_hash` for the *parent*, which
-    /// [`head_only`] refuses. Refusing here makes it fail at the first
-    /// impossible step with a message that says why, rather than the second.
+    /// block no longer in memory.
     fn get_state(
         &self,
         block: BlockNumber,
@@ -2118,9 +2029,10 @@ impl<N: ProviderNodeTypes<Primitives = reth_ethereum::EthPrimitives>> EngineProv
         overlay
             .set_evm_state(Arc::new(move |parent| {
                 let commit = commit_of_tag(&evm_store, &evm_seals, &evm_canonical, parent)?;
-                let provider = ArkivStateProvider::new(
+                let provider = ArkivStateProvider::at_block(
                     evm_store.clone(),
                     GolemAccounts::new(evm_store.clone(), commit),
+                    parent,
                     Arc::clone(&evm_base),
                 );
                 Ok(Box::new(provider.into_evm_state_provider()))

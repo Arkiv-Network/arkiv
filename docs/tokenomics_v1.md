@@ -13,7 +13,7 @@ of date. Where this document and the code disagree, the code is right and this d
   database work GolemDB measures for it. *Storage gas* pays for the space an entity occupies,
   multiplied by the number of blocks it occupies it. Storing more, or for longer, costs
   proportionally more.
-- **All prices come from the genesis file.** 32 GolemDB weights and 6 Arkiv storage parameters set
+- **All prices come from the genesis file.** 33 GolemDB weights and 6 Arkiv storage parameters set
   every price. They are fixed for the lifetime of a chain: changing them means a new chain.
 - **Today's values are placeholders, not calibrated prices.** On the dev chain, the floor that
   Ethereum puts on calldata (EIP-7623) currently dominates the compute fee, and the GolemDB weights
@@ -114,7 +114,7 @@ GolemDB prices each call from a *ledger*: how many times each kind of work was d
 cost is the ledger weighed with the genesis weights:
 
 ```
-call_cost = Σ_w  count_w × weight_w        over the 32 GolemDB weights w
+call_cost = Σ_w  count_w × weight_w        over the 33 GolemDB weights w
 ```
 
 For a write, GolemDB's own specification (`docs/golemdb-metering.md` in the GolemDB repository)

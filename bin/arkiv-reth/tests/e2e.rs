@@ -65,8 +65,8 @@ async fn spawn_dev_with(
 }
 
 /// A node that mines a block when a transaction arrives and none in between,
-/// so the test decides where each block ends. GolemDB keeps only the head's
-/// state, and this is how a test reads the state between two blocks on it.
+/// so the test decides where each block ends. GolemDB queries at its head
+/// only, and this is how a test queries the state between two blocks on it.
 async fn spawn_dev_mining_on_demand(
     key: &str,
 ) -> (
@@ -712,7 +712,8 @@ async fn query_operator_classes_over_a_live_node() {
         ("rank >= u256(20) && team = str('blue')", "-32001"), // removed operator
         ("$expiresAt >= 1", "-32002"),                        // system u64 needs its tag
         ("$createdAt >= u64(1)", "-32002"),                   // returned, never queried
-        ("rank != u256(30)", "-32002"),                       // != is not in the language
+        ("typeof(rank) != u256", "-32001"),                   // typeof takes = only
+        ("$expiresAt != 1", "-32002"),                        // != types its value as = does
         ("rank STARTSWITH u256(1)", "-32002"),                // a prefix needs a str
         ("rank BETWEEN u256(1) AND i32(5)", "-32002"),        // bounds of two types
         ("between = true", "-32001"),                         // a bare keyword: quote it
@@ -1217,26 +1218,163 @@ async fn query_words_as_attribute_names_over_a_live_node() {
     assert!(attr_value(&patched, "not").is_null(), "unset: {patched}");
 }
 
-/// `NOT` is the only negation, and it is the full complement.
+/// `NOT` is the full complement over the live entities: it also matches those
+/// without the attribute, with another type there or with it unindexed. `!=`
+/// matches none of these, only another value of the same type. Both follow the
+/// entities as they are patched and deleted, and a page, a selected count and
+/// `arkiv_getEntityCount` agree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "GolemDB v1.0.0, the version Arkiv pins, has no `NOT`"]
 async fn not_queries_over_a_live_node() {
     let (_node, client, caller) = spawn_dev(DEV_KEY_0).await;
-    let k = create_ranked_entities(&client, caller).await;
+    let entity_key = |nonce| {
+        B256::from(derive_entity_address(
+            DEV_CHAIN_ID,
+            &caller.into_array(),
+            EntityCreationNonce::new(nonce),
+            0,
+        ))
+    };
+    // 0 to 4: ranks 10 to 50, on red, red, blue, blue and green.
+    create_ranked_entities(&client, caller).await;
+    // 5 is on red with no rank; 6 has a `str` rank and 7 an unindexed `u256`
+    // one, and neither has a team.
+    let payload = Bytes::from_static(b"x");
+    client
+        .execute(vec![
+            create_op(1000, payload.clone(), vec![str_attr("team", "red", true)]),
+            create_op(1000, payload.clone(), vec![str_attr("rank", "30", true)]),
+            create_op(
+                1000,
+                payload,
+                vec![
+                    Attribute::from_value(
+                        Ident32::encode("rank").unwrap(),
+                        &AttributeValue::u256_from_u64(30),
+                        false,
+                    )
+                    .unwrap(),
+                ],
+            ),
+        ])
+        .await;
+    let k: Vec<String> = (0..8).map(|n| format!("{:#x}", entity_key(n))).collect();
     let expect =
         |idxs: &[usize]| -> BTreeSet<String> { idxs.iter().map(|i| k[*i].clone()).collect() };
-
-    for (query, matches) in [
-        ("NOT (rank = u256(10) OR rank = u256(50))", &[1, 2, 3][..]),
-        ("NOT team STARTSWITH str('re')", &[2, 3, 4]),
-        ("NOT (rank = u256(30))", &[0, 1, 3, 4]),
-    ] {
+    let matches = async |query: &str, idxs: &[usize]| {
         assert_eq!(
             result_keys(&client.query(query, 100, None).await),
-            expect(matches),
+            expect(idxs),
             "{query}"
         );
-    }
+        let count = u64::try_from(idxs.len()).unwrap();
+        let counted = client
+            .query_raw(query, serde_json::json!({ "select": { "count": true } }))
+            .await
+            .expect("a selected count");
+        assert_eq!(hex_quantity(&counted["count"]), count, "{query}");
+        assert_eq!(
+            client.entity_count(Some(query), None).await,
+            count,
+            "{query}"
+        );
+    };
+
+    matches("NOT (rank = u256(30))", &[0, 1, 3, 4, 5, 6, 7]).await;
+    matches(
+        "NOT (rank = u256(10) OR rank = u256(50))",
+        &[1, 2, 3, 5, 6, 7],
+    )
+    .await;
+    matches("NOT team STARTSWITH str('re')", &[2, 3, 4, 6, 7]).await;
+    // `exists` sees indexed attributes only, so 7 is in its complement.
+    matches("NOT exists(rank)", &[5, 7]).await;
+
+    matches("rank != u256(30)", &[0, 1, 3, 4]).await;
+    // 7 holds another value, 30, but unindexed.
+    matches("rank != u256(10)", &[1, 2, 3, 4]).await;
+    matches("rank != str('10')", &[6]).await;
+    matches("rank != i32(10)", &[]).await;
+    matches("team != str('blue')", &[0, 1, 4, 5]).await;
+    matches("NOT (rank != u256(30))", &[2, 5, 6, 7]).await;
+    matches("rank != u256(10) AND team != str('blue')", &[1, 4]).await;
+
+    // 2 leaves rank 30, 0 loses its rank, and 1 is deleted.
+    client
+        .execute(vec![
+            Operation::patch(entity_key(2), attrs(35, "blue")),
+            Operation::patch(
+                entity_key(0),
+                vec![Attribute::tombstone(Ident32::encode("rank").unwrap())],
+            ),
+            Operation::delete(entity_key(1)),
+        ])
+        .await;
+    matches("NOT (rank = u256(30))", &[0, 2, 3, 4, 5, 6, 7]).await;
+    matches("NOT exists(rank)", &[0, 5, 7]).await;
+    matches("rank != u256(30)", &[2, 3, 4]).await;
+}
+
+/// A `NOT` query sorts and pages like any other. Its complement holds an
+/// entity without the sort attribute, which sorts below every value: first
+/// ascending, last descending. A cursor carries it on, with its count. So does
+/// a `!=` query, which has no match without the attribute it tests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn not_queries_sort_and_page_over_a_live_node() {
+    // A later page is read at the first page's block, and GolemDB queries at
+    // its head only. So blocks come only with a transaction here.
+    let (_node, client, caller) = spawn_dev_mining_on_demand(DEV_KEY_0).await;
+    let mut k = create_ranked_entities(&client, caller).await;
+    // 5 is on red, with no rank.
+    client
+        .execute(vec![create_op(
+            1000,
+            Bytes::from_static(b"x"),
+            vec![str_attr("team", "red", true)],
+        )])
+        .await;
+    k.push(format!(
+        "{:#x}",
+        B256::from(derive_entity_address(
+            DEV_CHAIN_ID,
+            &caller.into_array(),
+            EntityCreationNonce::new(5),
+            0,
+        ))
+    ));
+    let keys = |idxs: &[usize]| -> Vec<String> { idxs.iter().map(|i| k[*i].clone()).collect() };
+
+    // Not blue: 0 (rank 10), 1 (20), 4 (50) and 5 (none).
+    let descending = "NOT (team = str('blue')) ORDER BY rank:u256 DESC";
+    let three = serde_json::json!({ "select": { "key": true, "count": true }, "limit": 3 });
+    let first = client
+        .query_raw(descending, three.clone())
+        .await
+        .expect("the first page");
+    assert_eq!(ordered_keys(&first), keys(&[4, 1, 0]));
+    assert_eq!(first["count"], "0x4");
+    let rest = next_page(&client, descending, three.clone(), &first).await;
+    assert_eq!(ordered_keys(&rest), keys(&[5]));
+    assert_eq!(rest["count"], "0x4", "the match set, not the page");
+    assert!(rest.get("cursor").is_none());
+
+    let ascending = "NOT (team = str('blue')) ORDER BY rank:u256";
+    assert_eq!(
+        ordered_keys(&client.query(ascending, 100, None).await),
+        keys(&[5, 0, 1, 4])
+    );
+
+    // Any rank but 20, so not 5, which has none.
+    let not_twenty = "rank != u256(20) ORDER BY rank:u256 DESC";
+    let first = client
+        .query_raw(not_twenty, three.clone())
+        .await
+        .expect("the first page");
+    assert_eq!(ordered_keys(&first), keys(&[4, 3, 2]));
+    assert_eq!(first["count"], "0x4");
+    let rest = next_page(&client, not_twenty, three, &first).await;
+    assert_eq!(ordered_keys(&rest), keys(&[0]));
+    assert_eq!(rest["count"], "0x4", "the match set, not the page");
+    assert!(rest.get("cursor").is_none());
 }
 
 /// A cursor carries a query on from the page it came with: through `$all`, a
@@ -1244,8 +1382,8 @@ async fn not_queries_over_a_live_node() {
 /// moved on, GolemDB refuses the cursor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cursors_page_through_the_matches_over_a_live_node() {
-    // A later page is read at the first page's block, and GolemDB keeps only
-    // the head's state. So blocks come only with a transaction here, and the
+    // A later page is read at the first page's block, and GolemDB queries at
+    // its head only. So blocks come only with a transaction here, and the
     // head stands still while a query is paged through.
     let builder = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth")).mine_on_transaction();
     let (_node, client, caller) = spawn_dev_with(builder, DEV_KEY_0).await;
@@ -1455,13 +1593,11 @@ async fn write_path_ops_over_a_live_node() {
     );
 }
 
-/// Historical reads (`arkiv_getEntity` / `arkiv_query` as of a past block): an
-/// entity updated at the tip still reads its original value, and matches its
-/// original query, as of the block it was created in. A cursor carries on at
-/// its page's block after the chain has moved on, and an entity that has
-/// expired still reads as it was in the blocks before.
+/// Historical entity reads (`arkiv_getEntity` as of a past block): an entity
+/// updated at the tip still reads its original value as of the block it was
+/// created in, and an entity that has expired still reads as it was in the
+/// blocks before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "Arkiv on GolemDB answers at the head only; older blocks need GolemDB's history"]
 async fn historical_reads_over_a_live_node() {
     let (_node, client, caller) = spawn_dev(DEV_KEY_0).await;
 
@@ -1474,7 +1610,6 @@ async fn historical_reads_over_a_live_node() {
         ))
     };
     let key = entity_key(0);
-    let ks = format!("{key:#x}");
     // Lives `SHORT_LIFETIME` blocks, so it expires and is purged during the test.
     let brief = entity_key(1);
 
@@ -1486,12 +1621,6 @@ async fn historical_reads_over_a_live_node() {
         .await;
     let created = hex_quantity(&client.get_entity(key).await["createdAt"]);
     let expires_at = hex_quantity(&client.get_entity(brief).await["expiresAt"]);
-    // The first of two pages, read before the chain moves on.
-    let one = serde_json::json!({ "limit": 1 });
-    let first_page = client
-        .query_raw("*", one.clone())
-        .await
-        .expect("the first page");
 
     client
         .execute(vec![{
@@ -1501,41 +1630,15 @@ async fn historical_reads_over_a_live_node() {
         }])
         .await;
 
-    // The tip reflects the update.
+    // The tip reflects the update; the create block has the original.
     assert_eq!(
         attr_value(&client.get_entity(key).await, "payload"),
         "0x7632"
     ); // "v2"
     assert_eq!(
-        result_keys(&client.query("rank = u256(100)", 100, None).await),
-        BTreeSet::from([ks.clone()]),
-    );
-    assert!(result_keys(&client.query("rank = u256(10)", 100, None).await).is_empty());
-
-    // As of the create block, both the entity and the query see the ORIGINAL state.
-    assert_eq!(
         attr_value(&client.get_entity_at(key, created).await, "payload"),
         "0x7631"
     ); // "v1"
-    assert_eq!(
-        result_keys(&client.query_at("rank = u256(10)", created).await),
-        BTreeSet::from([ks.clone()]),
-        "historical query sees the original rank",
-    );
-    assert!(
-        result_keys(&client.query_at("rank = u256(100)", created).await).is_empty(),
-        "the updated rank did not exist yet at the create block",
-    );
-
-    // A cursor carries on at its page's block, though the chain has moved on.
-    let second_page = next_page(&client, "*", one, &first_page).await;
-    let mut paged = result_keys(&first_page);
-    paged.extend(result_keys(&second_page));
-    assert_eq!(
-        paged,
-        BTreeSet::from([ks.clone(), format!("{brief:#x}")]),
-        "the two pages hold the two entities of the first page's block"
-    );
 
     // Past its expiry block the short-lived entity is gone from the tip, and
     // history has it still: at its last live block it is live, record and all.
@@ -1553,6 +1656,78 @@ async fn historical_reads_over_a_live_node() {
     assert!(
         client.debug_entity_exists_at(brief, expires_at - 1).await,
         "and its record"
+    );
+}
+
+/// Historical queries (`arkiv_query` as of a past block): an entity updated at
+/// the tip still matches its original query as of the block it was created
+/// in, and a cursor carries on at its page's block after the chain has moved
+/// on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "GolemDB queries at its head only; a query or cursor at an older block needs it to query a past commit"]
+async fn historical_queries_over_a_live_node() {
+    let (_node, client, caller) = spawn_dev(DEV_KEY_0).await;
+
+    let entity_key = |nonce| {
+        B256::from(derive_entity_address(
+            DEV_CHAIN_ID,
+            &caller.into_array(),
+            EntityCreationNonce::new(nonce),
+            0,
+        ))
+    };
+    let key = entity_key(0);
+    let ks = format!("{key:#x}");
+    let other = entity_key(1);
+
+    client
+        .execute(vec![
+            create_op(1000, Bytes::from_static(b"v1"), attrs(10, "red")),
+            create_op(1000, Bytes::from_static(b"other"), vec![]),
+        ])
+        .await;
+    let created = hex_quantity(&client.get_entity(key).await["createdAt"]);
+    // The first of two pages, read before the chain moves on.
+    let one = serde_json::json!({ "limit": 1 });
+    let first_page = client
+        .query_raw("*", one.clone())
+        .await
+        .expect("the first page");
+
+    client
+        .execute(vec![{
+            let mut muts = attrs(100, "red");
+            muts.push(payload_attr(Bytes::from_static(b"v2")));
+            Operation::patch(key, muts)
+        }])
+        .await;
+
+    // The tip matches the updated rank only.
+    assert_eq!(
+        result_keys(&client.query("rank = u256(100)", 100, None).await),
+        BTreeSet::from([ks.clone()]),
+    );
+    assert!(result_keys(&client.query("rank = u256(10)", 100, None).await).is_empty());
+
+    // As of the create block, the query sees the ORIGINAL state.
+    assert_eq!(
+        result_keys(&client.query_at("rank = u256(10)", created).await),
+        BTreeSet::from([ks.clone()]),
+        "historical query sees the original rank",
+    );
+    assert!(
+        result_keys(&client.query_at("rank = u256(100)", created).await).is_empty(),
+        "the updated rank did not exist yet at the create block",
+    );
+
+    // A cursor carries on at its page's block, though the chain has moved on.
+    let second_page = next_page(&client, "*", one, &first_page).await;
+    let mut paged = result_keys(&first_page);
+    paged.extend(result_keys(&second_page));
+    assert_eq!(
+        paged,
+        BTreeSet::from([ks, format!("{other:#x}")]),
+        "the two pages hold the two entities of the first page's block"
     );
 }
 
@@ -1654,7 +1829,8 @@ async fn unauthorized_ops_and_batch_atomicity_over_a_live_node() {
 /// Every read sees an entity until the block before its expiry block, and none
 /// does in that block, though its record is still stored: `arkiv_getEntity`,
 /// `arkiv_query` (a page, and a count only), `arkiv_getEntityCount` (with a
-/// query and without) and the two views.
+/// query and without) and the two views. That holds for a `NOT` query and a
+/// `!=` one too: an expired entity is in no query's matches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reads_hide_an_entity_from_its_expiry_block_on() {
     let (_node, client, caller) = spawn_dev_mining_on_demand(DEV_KEY_0).await;
@@ -1679,19 +1855,27 @@ async fn reads_hide_an_entity_from_its_expiry_block_on() {
         })
         .collect();
     let expires_at = hex_quantity(&client.get_entity(keys[0]).await["expiresAt"]);
-    let query = "rank = u256(1)";
-    // Whether getEntity returns `key`; how many entities the query finds, as a
-    // page and as a count only; and the count with that query and without one.
+    // Each matches every entity: all hold rank 1.
+    let queries = ["rank = u256(1)", "NOT (rank = u256(2))", "rank != u256(2)"];
+    // Whether getEntity returns `key`; for each query, how many entities it
+    // finds as a page, as a count only and as a count with that query; and
+    // the count without one.
     let reads = async |key: B256| {
-        let count_only = client
-            .query_raw(query, serde_json::json!({ "select": { "count": true } }))
-            .await
-            .expect("count only");
+        let mut found = Vec::new();
+        for query in queries {
+            let count_only = client
+                .query_raw(query, serde_json::json!({ "select": { "count": true } }))
+                .await
+                .expect("count only");
+            found.push((
+                u64::try_from(result_keys(&client.query(query, 100, None).await).len()).unwrap(),
+                hex_quantity(&count_only["count"]),
+                client.entity_count(Some(query), None).await,
+            ));
+        }
         (
             !client.get_entity(key).await.is_null(),
-            u64::try_from(result_keys(&client.query(query, 100, None).await).len()).unwrap(),
-            hex_quantity(&count_only["count"]),
-            client.entity_count(Some(query), None).await,
+            found,
             client.entity_count(None, None).await,
         )
     };
@@ -1720,9 +1904,10 @@ async fn reads_hide_an_entity_from_its_expiry_block_on() {
         mine_block(&client).await;
     }
     assert_eq!(records_left(&client, &keys).await, keys.len(), "all stored");
+    let every = (entity_count, entity_count, entity_count);
     assert_eq!(
         reads(keys[0]).await,
-        (true, entity_count, entity_count, entity_count, entity_count),
+        (true, vec![every; queries.len()], entity_count),
         "the reads see them"
     );
     assert_eq!(views(keys[0]).await, live, "and the views");
@@ -1738,7 +1923,11 @@ async fn reads_hide_an_entity_from_its_expiry_block_on() {
         }
     }
     let key = stored.expect("the purge leaves at least one record in the expiry block");
-    assert_eq!(reads(key).await, (false, 0, 0, 0, 0), "the reads hide it");
+    assert_eq!(
+        reads(key).await,
+        (false, vec![(0, 0, 0); queries.len()], 0),
+        "the reads hide it"
+    );
     assert_eq!(views(key).await, hidden, "and the views");
 }
 

@@ -20,9 +20,11 @@ services:
       # The node needs a store named. This dev stack runs on GolemDB, kept in
       # the node-data volume next to the datadir.
       ARKIV_STORE_PATH: /data/golemdb
-      # How much history GolemDB keeps: `head-only` (the default), a number of
-      # past blocks besides the head, or `archive` for every block.
-      ARKIV_STORE_HISTORY: head-only
+      # How much history GolemDB keeps: `archive` (the default) for every
+      # block, or a number of past blocks besides the head, at least the
+      # genesis min_retention (256). Blocks, transactions and receipts older
+      # than that go with the state.
+      ARKIV_STORE_HISTORY: archive
     command:
       - node
       - --dev

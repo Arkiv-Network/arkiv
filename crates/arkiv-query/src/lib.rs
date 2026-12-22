@@ -35,6 +35,12 @@
 //! deliberate — if a bare number meant different types in different places, you
 //! could not read a predicate and know what it asserts.
 //!
+//! `a != v` matches the entities whose `a` holds a value of `v`'s type other
+//! than `v`. An entity without `a`, or with another type there, does not match:
+//! that wider complement is `NOT (a = v)`. `exists(a)` matches the entities
+//! holding an `a` of any type, and `typeof(a) = i32` those whose `a` is an
+//! `i32`. Every predicate sees indexed attributes only.
+//!
 //! Every type the language can write is ordered, so `< <= > >=` take any of
 //! them: numerically for `i32`, `u64`, `u256` and `dec`, `false < true` for a
 //! `bool`, and unsigned byte order for `str`, `bytes32`, `addr` and `key`.
@@ -86,16 +92,7 @@
 //! assert!(parse_statement("* ORDER BY rank").is_err());
 //! ```
 //!
-//! ## What this version leaves out
-//!
-//! `!=` is **reserved but not implemented**: typed value-negation is
-//! `exists(attr)` minus `attr = value`, which no single store predicate
-//! expresses, and answering it from what exists would silently return the
-//! wider `NOT` complement instead. It parses to a directive error naming the
-//! alternative; `NOT (attr = value)` gives the complement explicitly.
-//!
-//! `exists(…)` and `typeof(…)` **are** implemented — see the presence
-//! operators above.
+//! ## Examples
 //!
 //! ```
 //! use arkiv_query::parse;
@@ -103,6 +100,9 @@
 //!
 //! assert_eq!(parse("*").unwrap(), Query::All);
 //! assert!(parse("level >= i32(10) AND name = str('Bob')").is_ok());
+//!
+//! // `!=` is a predicate of its own, not the complement of `=`.
+//! assert_ne!(parse("level != 10").unwrap(), parse("NOT (level = 10)").unwrap());
 //!
 //! // A prefix on anything but a string is rejected, not answered emptily.
 //! assert!(parse("level STARTSWITH i32(1)").is_err());
