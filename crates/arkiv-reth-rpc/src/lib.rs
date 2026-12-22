@@ -190,6 +190,17 @@ where
     .map_err(|e| internal_error(format!("task join: {e}")))?
 }
 
+/// The block a read answers for, resolved: see [`resolve_at`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Resolved {
+    /// The block's number.
+    number: BlockNumber,
+    /// The chain tip's number when the block was resolved.
+    tip: BlockNumber,
+    /// The store commit that holds the block's state.
+    commit: CommitId,
+}
+
 /// The block a read answers for and the store commit that holds its state:
 /// the tip when `block` is `None`, else that block.
 ///
@@ -205,7 +216,7 @@ fn resolve_at<Provider>(
     store: &HostStore,
     seals: &BlockSeals,
     block: Option<u64>,
-) -> Result<(BlockNumber, CommitId), ErrorObjectOwned>
+) -> Result<Resolved, ErrorObjectOwned>
 where
     Provider: BlockNumReader,
 {
@@ -229,7 +240,11 @@ where
             }
         };
         return match seals.wait_for_commit(store, head.best_hash.0, is_head) {
-            Ok(commit) => Ok((number, commit)),
+            Ok(commit) => Ok(Resolved {
+                number,
+                tip,
+                commit,
+            }),
             Err(CommitWaitError::NotComing(_)) => Err(match lookup_failure.take() {
                 Some(error) => internal_error(format!("chain_info: {error:?}")),
                 None => block_unavailable(number, tip, NOT_COMMITTED),
@@ -249,7 +264,11 @@ where
         .commit_by_tag(hash.0)
         .map_err(|e| internal_error(format!("resolve commit for block {number}: {e:?}")))?
         .ok_or_else(|| block_unavailable(number, tip, NOT_RETAINED))?;
-    Ok((number, commit))
+    Ok(Resolved {
+        number,
+        tip,
+        commit,
+    })
 }
 
 /// Why a read at a commit failed.
@@ -265,11 +284,12 @@ enum ReadFailure {
 }
 
 impl ReadFailure {
-    /// The error a caller sees for a read at block `number` that failed.
-    fn into_error(self, number: BlockNumber) -> ErrorObjectOwned {
+    /// The error a caller sees for a read at block `number` that failed, with
+    /// the chain at `tip`.
+    fn into_error(self, number: BlockNumber, tip: BlockNumber) -> ErrorObjectOwned {
         match self {
-            Self::NotRetained => block_unavailable(number, number, NOT_RETAINED),
-            Self::NotHead => block_unavailable(number, number, HEAD_ONLY),
+            Self::NotRetained => block_unavailable(number, tip, NOT_RETAINED),
+            Self::NotHead => block_unavailable(number, tip, HEAD_ONLY),
             Self::Other(error) => error,
         }
     }
@@ -299,19 +319,27 @@ fn store_failure(context: &'static str) -> impl FnOnce(ReadError) -> ReadFailure
 /// runs once more on a fresh `resolve`: a read at the tip moves to the new tip,
 /// and a past block that fails again is one the store answers at its head only.
 fn read_at<T>(
-    resolve: impl Fn() -> Result<(BlockNumber, CommitId), ErrorObjectOwned>,
+    resolve: impl Fn() -> Result<Resolved, ErrorObjectOwned>,
     read: impl Fn(BlockNumber, CommitId) -> Result<T, ReadFailure>,
 ) -> Result<T, ErrorObjectOwned> {
-    let (number, commit) = resolve()?;
+    let Resolved {
+        number,
+        tip,
+        commit,
+    } = resolve()?;
     match read(number, commit) {
         Ok(value) => return Ok(value),
         Err(ReadFailure::NotHead) => {}
         Err(failure @ (ReadFailure::NotRetained | ReadFailure::Other(_))) => {
-            return Err(failure.into_error(number));
+            return Err(failure.into_error(number, tip));
         }
     }
-    let (number, commit) = resolve()?;
-    read(number, commit).map_err(|failure| failure.into_error(number))
+    let Resolved {
+        number,
+        tip,
+        commit,
+    } = resolve()?;
+    read(number, commit).map_err(|failure| failure.into_error(number, tip))
 }
 
 /// The rule: an entity is live at `block` while its expiry block is still ahead.
@@ -549,12 +577,35 @@ mod tests {
 
     /// Finds block `first` and its commit, then the next block on each call, as
     /// a chain that moves on between calls would.
-    fn tip_from(first: u64) -> impl Fn() -> Result<(BlockNumber, CommitId), ErrorObjectOwned> {
+    fn tip_from(first: u64) -> impl Fn() -> Result<Resolved, ErrorObjectOwned> {
         let next = Cell::new(first);
         move || {
             let number = next.replace(next.get() + 1);
-            Ok((number, CommitId(number)))
+            Ok(Resolved {
+                number,
+                tip: number,
+                commit: CommitId(number),
+            })
         }
+    }
+
+    /// Finds block 5 on a chain whose tip is block 9, on every call.
+    fn past_block() -> Result<Resolved, ErrorObjectOwned> {
+        Ok(Resolved {
+            number: 5,
+            tip: 9,
+            commit: CommitId(5),
+        })
+    }
+
+    /// The `requested` and `latest` blocks a refusal names.
+    fn named_blocks(error: &ErrorObjectOwned) -> (u64, u64) {
+        let data: serde_json::Value =
+            serde_json::from_str(error.data().expect("the refusal has data").get()).unwrap();
+        (
+            data["requested"].as_u64().unwrap(),
+            data["latest"].as_u64().unwrap(),
+        )
     }
 
     /// A read that lost its commit to the next block runs again at that block.
@@ -568,28 +619,32 @@ mod tests {
     }
 
     /// A commit the store no longer keeps is refused as not retained, not as
-    /// internal, and without a second try.
+    /// internal, and without a second try. The refusal names the block asked
+    /// for and the chain's tip.
     #[test]
     fn a_commit_no_longer_kept_is_not_retained() {
         let tries = Cell::new(0);
-        let read = read_at(tip_from(5), |_, _| {
+        let read = read_at(past_block, |_, _| {
             tries.set(tries.get() + 1);
             Err::<(), _>(ReadFailure::NotRetained)
         });
         let error = read.unwrap_err();
         assert_eq!(error.code(), rpc_error_codes::BLOCK_UNAVAILABLE);
         assert!(error.message().contains(NOT_RETAINED), "{error:?}");
+        assert_eq!(named_blocks(&error), (5, 9));
         assert_eq!(tries.get(), 1);
     }
 
     /// A commit the store keeps but cannot read at on both tries is one the
-    /// store reads at its head only, as GolemDB runs queries.
+    /// store reads at its head only, as GolemDB runs queries. The refusal
+    /// names the block asked for and the chain's tip.
     #[test]
     fn a_kept_commit_unreadable_twice_is_read_at_the_head_only() {
-        let read = read_at(tip_from(5), |_, _| Err::<(), _>(ReadFailure::NotHead));
+        let read = read_at(past_block, |_, _| Err::<(), _>(ReadFailure::NotHead));
         let error = read.unwrap_err();
         assert_eq!(error.code(), rpc_error_codes::BLOCK_UNAVAILABLE);
         assert!(error.message().contains(HEAD_ONLY), "{error:?}");
+        assert_eq!(named_blocks(&error), (5, 9));
     }
 
     /// Any other failure reaches the caller as it is, without a second try.

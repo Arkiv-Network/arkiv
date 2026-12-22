@@ -1670,6 +1670,7 @@ dependencies = [
  "alloy-rlp",
  "alloy-rpc-types-engine",
  "arkiv-golemdb",
+ "arkiv-golemdb-state",
  "arkiv-interfaces",
  "arkiv-reth-statemanager",
  "eyre",

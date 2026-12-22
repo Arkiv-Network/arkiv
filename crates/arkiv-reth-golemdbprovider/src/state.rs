@@ -382,11 +382,12 @@ fn decode_row(row: &SegmentRow) -> ProviderResult<Header> {
 mod tests {
     use super::*;
     use alloy_primitives::U256;
+    use arkiv_golemdb_state::accounts::{CELL_BALANCE, record_key};
     use arkiv_interfaces::constants::{
         MAX_ATTRIBUTE_NAME_BYTES, MAX_BYTES_VALUE_LEN, MAX_STR_BYTES,
     };
     use arkiv_interfaces::entity_records::{MAX_RECORD_CELLS, MAX_RECORD_INDEXED_CELLS};
-    use arkiv_interfaces::store::CommitId;
+    use arkiv_interfaces::store::{Cell, CellChange, CellName, CommitId, TypeId};
     use arkiv_reth_statemanager::{GenesisAccount, seed_genesis};
     use tempfile::TempDir;
 
@@ -430,9 +431,22 @@ mod tests {
         (store, commit)
     }
 
-    /// Commit one more block.
-    fn commit_block(store: &HostStore) {
+    /// Commit one more block, in which Alice's balance becomes `balance`.
+    fn commit_block(store: &HostStore, balance: u64) {
         let branch = store.begin(None).unwrap();
+        let cell = Cell::field(
+            TypeId::U256,
+            U256::from(balance).to_be_bytes::<32>().to_vec(),
+        );
+        store
+            .patch(
+                branch,
+                record_key(ALICE.into_array()),
+                None,
+                vec![(CellName::from(CELL_BALANCE), CellChange::Set(cell))],
+                None,
+            )
+            .unwrap();
         store.commit(branch).unwrap();
     }
 
@@ -458,7 +472,7 @@ mod tests {
         let (store, commit) = store_with_alice(&dir, 1, 5);
         let block = genesis_state(&store, commit);
 
-        commit_block(&store);
+        commit_block(&store, 9);
         assert_eq!(balance(&block).unwrap(), U256::from(5));
     }
 
@@ -469,8 +483,8 @@ mod tests {
         let latest = latest_state(&store, tip);
         assert_eq!(balance(&latest).unwrap(), U256::from(5));
 
-        commit_block(&store);
-        assert_eq!(balance(&latest).unwrap(), U256::from(5));
+        commit_block(&store, 9);
+        assert_eq!(balance(&latest).unwrap(), U256::from(9));
     }
 
     /// Refused as the block's state not being found, which is what asking for
@@ -483,7 +497,7 @@ mod tests {
         assert_eq!(balance(&block).unwrap(), U256::from(5));
         assert!(block.state_root(HashedPostState::default()).is_ok());
 
-        commit_block(&store);
+        commit_block(&store, 9);
         let not_found = |error| matches!(error, ProviderError::StateForHashNotFound(GENESIS));
         assert!(not_found(balance(&block).unwrap_err()));
         assert!(not_found(

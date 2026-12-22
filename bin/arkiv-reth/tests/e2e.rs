@@ -1829,7 +1829,8 @@ async fn unauthorized_ops_and_batch_atomicity_over_a_live_node() {
 /// Every read sees an entity until the block before its expiry block, and none
 /// does in that block, though its record is still stored: `arkiv_getEntity`,
 /// `arkiv_query` (a page, and a count only), `arkiv_getEntityCount` (with a
-/// query and without) and the two views.
+/// query and without) and the two views. That holds for a `NOT` query and a
+/// `!=` one too: an expired entity is in no query's matches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reads_hide_an_entity_from_its_expiry_block_on() {
     let (_node, client, caller) = spawn_dev_mining_on_demand(DEV_KEY_0).await;
@@ -1854,19 +1855,27 @@ async fn reads_hide_an_entity_from_its_expiry_block_on() {
         })
         .collect();
     let expires_at = hex_quantity(&client.get_entity(keys[0]).await["expiresAt"]);
-    let query = "rank = u256(1)";
-    // Whether getEntity returns `key`; how many entities the query finds, as a
-    // page and as a count only; and the count with that query and without one.
+    // Each matches every entity: all hold rank 1.
+    let queries = ["rank = u256(1)", "NOT (rank = u256(2))", "rank != u256(2)"];
+    // Whether getEntity returns `key`; for each query, how many entities it
+    // finds as a page, as a count only and as a count with that query; and
+    // the count without one.
     let reads = async |key: B256| {
-        let count_only = client
-            .query_raw(query, serde_json::json!({ "select": { "count": true } }))
-            .await
-            .expect("count only");
+        let mut found = Vec::new();
+        for query in queries {
+            let count_only = client
+                .query_raw(query, serde_json::json!({ "select": { "count": true } }))
+                .await
+                .expect("count only");
+            found.push((
+                u64::try_from(result_keys(&client.query(query, 100, None).await).len()).unwrap(),
+                hex_quantity(&count_only["count"]),
+                client.entity_count(Some(query), None).await,
+            ));
+        }
         (
             !client.get_entity(key).await.is_null(),
-            u64::try_from(result_keys(&client.query(query, 100, None).await).len()).unwrap(),
-            hex_quantity(&count_only["count"]),
-            client.entity_count(Some(query), None).await,
+            found,
             client.entity_count(None, None).await,
         )
     };
@@ -1895,9 +1904,10 @@ async fn reads_hide_an_entity_from_its_expiry_block_on() {
         mine_block(&client).await;
     }
     assert_eq!(records_left(&client, &keys).await, keys.len(), "all stored");
+    let every = (entity_count, entity_count, entity_count);
     assert_eq!(
         reads(keys[0]).await,
-        (true, entity_count, entity_count, entity_count, entity_count),
+        (true, vec![every; queries.len()], entity_count),
         "the reads see them"
     );
     assert_eq!(views(keys[0]).await, live, "and the views");
@@ -1913,7 +1923,11 @@ async fn reads_hide_an_entity_from_its_expiry_block_on() {
         }
     }
     let key = stored.expect("the purge leaves at least one record in the expiry block");
-    assert_eq!(reads(key).await, (false, 0, 0, 0, 0), "the reads hide it");
+    assert_eq!(
+        reads(key).await,
+        (false, vec![(0, 0, 0); queries.len()], 0),
+        "the reads hide it"
+    );
     assert_eq!(views(key).await, hidden, "and the views");
 }
 
