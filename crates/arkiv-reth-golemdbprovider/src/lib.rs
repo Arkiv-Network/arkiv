@@ -1055,14 +1055,23 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
     /// acknowledged as durable the engine drops it from memory too -- so
     /// reth's `state_by_block_hash` finds it in neither place and reports
     /// `StateForHashNotFound` for a block the store holds perfectly well.
+    ///
+    /// Before the head, it answers accounts and refuses execution. The head is
+    /// compared here, not when a transaction runs, so a block committed after
+    /// this does not refuse a call already under way.
     fn block_state(&self, hash: BlockHash) -> ProviderResult<StateProviderBox> {
         let commit = self.commit_of(hash)?;
-        Ok(Box::new(ArkivStateProvider::at_block(
+        let state = ArkivStateProvider::at_block(
             self.store.clone(),
             GolemAccounts::new(self.store.clone(), commit),
             hash,
             Arc::clone(&self.blocks_base),
-        )))
+        );
+        Ok(Box::new(if commit == self.store.head() {
+            state
+        } else {
+            state.refuse_execution()
+        }))
     }
 
     /// The commit a block hash names, through the commit's host tag.
@@ -1615,6 +1624,7 @@ impl<N: ProviderNodeTypes> StateProviderFactory for ArkivProvider<N> {
     ) -> ProviderResult<StateProviderBox> {
         match number_or_tag {
             BlockNumberOrTag::Number(number) => self.numbered_block_state(number),
+            BlockNumberOrTag::Earliest => self.numbered_block_state(0),
             // Every other tag resolves to a block the node considers current.
             // Arkiv commits only blocks it will not reorg, so latest, safe and
             // finalized are all reth's head, once committed.
