@@ -81,11 +81,27 @@ struct ArkivConfig {
 #[derive(Clone, Copy, Deserialize)]
 #[serde(tag = "strategy", rename_all = "snake_case", deny_unknown_fields)]
 enum PurgeConfig {
-    ExpiryOrder { work_limit: u64 },
+    ExpiryOrder {
+        #[serde(deserialize_with = "max_block_gas_percent")]
+        max_block_gas_percent: u8,
+    },
+}
+
+/// A whole percentage from 1 to 100.
+fn max_block_gas_percent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    let percent = u64::deserialize(d)?;
+    u8::try_from(percent)
+        .ok()
+        .filter(|percent| (1..=100).contains(percent))
+        .ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "max_block_gas_percent must be 1 to 100, not {percent}"
+            ))
+        })
 }
 
 /// Reads the purge setting from an object only. serde alone would also read a
-/// list such as `["expiry_order", 170000]`, and `null` for an optional one.
+/// list such as `["expiry_order", 40]`, and `null` for an optional one.
 fn purge<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<PurgeConfig>, D::Error> {
     struct Object;
     impl<'de> serde::de::Visitor<'de> for Object {
@@ -105,7 +121,11 @@ fn purge<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<PurgeConfig>, 
 impl From<PurgeConfig> for PurgeStrategy {
     fn from(config: PurgeConfig) -> Self {
         match config {
-            PurgeConfig::ExpiryOrder { work_limit } => Self::ExpiryOrder { work_limit },
+            PurgeConfig::ExpiryOrder {
+                max_block_gas_percent,
+            } => Self::ExpiryOrder {
+                max_block_gas_percent,
+            },
         }
     }
 }
@@ -853,7 +873,7 @@ mod tests {
 
     /// A purge setting with one thing changed from a valid one.
     fn purge_setting(edit: impl FnOnce(&mut Value)) -> Value {
-        let mut purge = json!({ "strategy": "expiry_order", "work_limit": 50_000 });
+        let mut purge = json!({ "strategy": "expiry_order", "max_block_gas_percent": 40 });
         edit(&mut purge);
         purge
     }
@@ -865,10 +885,15 @@ mod tests {
         assert_eq!(with_arkiv(arkiv(|_| {})).unwrap().purge(), None);
         let mut on = arkiv(|_| {});
         on["purge"] = purge_setting(|_| {});
-        assert_eq!(
-            with_arkiv(on).unwrap().purge(),
-            Some(PurgeStrategy::ExpiryOrder { work_limit: 50_000 })
-        );
+        for max_block_gas_percent in [1, 100] {
+            on["purge"]["max_block_gas_percent"] = json!(max_block_gas_percent);
+            assert_eq!(
+                with_arkiv(on.clone()).unwrap().purge(),
+                Some(PurgeStrategy::ExpiryOrder {
+                    max_block_gas_percent
+                })
+            );
+        }
     }
 
     /// A purge setting a node cannot run is refused when the chain is read, so
@@ -888,20 +913,37 @@ mod tests {
             ),
             (without("strategy"), "missing field `strategy`".to_owned()),
             (
-                without("work_limit"),
-                "missing field `work_limit`".to_owned(),
+                without("max_block_gas_percent"),
+                "missing field `max_block_gas_percent`".to_owned(),
             ),
             (
                 purge_setting(|purge| purge["budget"] = json!(1)),
                 "unknown field `budget`".to_owned(),
             ),
             (
-                purge_setting(|purge| purge["work_limit"] = json!(-1)),
+                purge_setting(|purge| purge["max_block_gas_percent"] = json!(-1)),
                 "invalid value: integer `-1`".to_owned(),
             ),
             (
-                purge_setting(|purge| purge["work_limit"] = json!("50000")),
-                "invalid type: string \"50000\"".to_owned(),
+                purge_setting(|purge| purge["max_block_gas_percent"] = json!("40")),
+                "invalid type: string \"40\"".to_owned(),
+            ),
+            (
+                purge_setting(|purge| purge["max_block_gas_percent"] = json!(40.5)),
+                "invalid type: floating point `40.5`".to_owned(),
+            ),
+            (
+                purge_setting(|purge| purge["max_block_gas_percent"] = json!(0)),
+                "max_block_gas_percent must be 1 to 100, not 0".to_owned(),
+            ),
+            (
+                purge_setting(|purge| purge["max_block_gas_percent"] = json!(101)),
+                "max_block_gas_percent must be 1 to 100, not 101".to_owned(),
+            ),
+            // More than a byte holds.
+            (
+                purge_setting(|purge| purge["max_block_gas_percent"] = json!(300)),
+                "max_block_gas_percent must be 1 to 100, not 300".to_owned(),
             ),
             (
                 json!("expiry_order"),
@@ -909,7 +951,7 @@ mod tests {
             ),
             (json!(null), format!("invalid type: null, {not_an_object}")),
             (
-                json!(["expiry_order", 50_000]),
+                json!(["expiry_order", 40]),
                 format!("invalid type: sequence, {not_an_object}"),
             ),
         ] {

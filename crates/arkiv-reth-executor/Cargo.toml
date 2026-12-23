@@ -35,3 +35,6 @@ metrics-util.workspace = true
 arkiv-golemdb-state.workspace = true
 # In-memory GolemDB, the store the node runs on, for the executor's tests.
 arkiv-golemdb.workspace = true
+# The repository's genesis files, to check a purge budget against their prices.
+arkiv-reth-chainspec.workspace = true
+serde_json.workspace = true

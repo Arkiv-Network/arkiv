@@ -259,7 +259,7 @@ How the chain removes expired entities. Without the field, the purge step that r
   "config": {
     "arkiv": {
       "golemdb": { "…": "…" },
-      "purge": { "strategy": "expiry_order", "work_limit": 170000 }
+      "purge": { "strategy": "expiry_order", "max_block_gas_percent": 40 }
     }
   }
 }
@@ -267,11 +267,13 @@ How the chain removes expired entities. Without the field, the purge step that r
 
 `strategy` names the rules the step follows: which expired entities it removes first, and how it decides when a block has done enough. The rules are in the node's code. The other fields are that strategy's own settings, so each strategy has its own.
 
-The only strategy is `expiry_order`. It takes the entities whose expiry block has come in the parent block's state, the oldest expiry first and entities with the same expiry in the order they were created, skips any that the block's transactions already removed, and stops at the first one that does not fit the work left. What it did not get to waits for the next block. For every 100 entities it takes, the step reads every expired entity still stored, so a large backlog makes blocks slow: do not turn it on in production yet.
+The only strategy is `expiry_order`. It takes the entities whose expiry block has come in the parent block's state, the oldest expiry first and entities with the same expiry in the order they were created, skips any that the block's transactions already removed, and stops at the first one that costs more than what is left of its budget. What it did not get to waits for the next block. For every 100 entities it takes, the step reads every expired entity still stored, so a large backlog makes blocks slow: do not turn it on in production yet.
 
-`work_limit` is the most deletion work one block's step may do. Removing an entity counts as its deletion cost, `purge_cost`: 10,000, plus 5,000 for each indexed attribute, which is what the purge transaction pays for the same removal in gas. It is not block gas, and nobody pays for it.
+`max_block_gas_percent` sets the purge budget: the most gas the step may use in a block, as a percentage of that block's gas limit. It is a whole number from 1 to 100. The step counts what GolemDB charges for each delete at the chain's own prices, including the work for the delete that didn't fit. Looking up the expired entities is not counted. This gas is not part of the block's `gasUsed`, and nobody pays for it.
 
-An entity that costs more than the whole `work_limit` stops the step at that entity in every block, until something else removes the entity. The purge transaction does not remove block 0's entities, so on a prefilled chain nothing else does. A `work_limit` of at least 170,000, the cost of an entity with the most indexed attributes an entity can have (32), avoids it. The node does not refuse a smaller one.
+The budget must be at least what it costs to delete the most expensive entity the chain allows: one with the maximum number of attributes, all of them indexed. Otherwise the purge gets stuck on that entity and never reaches the ones after it. With the prices and gas limits in `genesis/dev.json` and `genesis/example.json`, even 1 percent covers that cost.
+
+Deletes must also cost something. If the chain's prices make them free, the budget limits nothing. The node checks neither of these.
 
 Every node of a chain has to run the same purge, so the node reads the field once, at start, and an unknown strategy, a missing or unknown field, or a malformed value stops it with the reason. The field must be an object: `null` or a list is refused too, and for no purge the field is left out. The field is not committed to the store, so block 0's hash does not depend on it. A node whose file differs from its peers' agrees with them until the first block whose purge removes something else; from there they refuse each other's blocks. Changing the field on a running chain does the same. On a prefilled chain the field is also part of the file's hash the prefill records (section 7), so there a node whose file names another purge than the prefill's does not start.
 

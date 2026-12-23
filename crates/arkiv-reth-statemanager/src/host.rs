@@ -28,10 +28,10 @@ use arkiv_interfaces::primitives::{
 use arkiv_interfaces::purge::{PurgeReport, expired_filter};
 use arkiv_interfaces::statemanager::{
     AccountBalancesStore, AccountNoncesStore, BlockRef, Commitment, EntityCreationNoncesStore,
-    EntityStore, EntityUpdates, ReadMode, StateCommit, StateView, StoredEntity,
+    EntityDeletion, EntityStore, EntityUpdates, ReadMode, StateCommit, StateView, StoredEntity,
 };
 use arkiv_interfaces::store::{
-    BranchId, CommitId, Metered, SealedCommit, Store, StoreError, StoreExt,
+    BranchId, Budget, CommitId, Metered, SealedCommit, Store, StoreError, StoreExt,
 };
 use reth_ethereum::evm::primitives::Database;
 use reth_ethereum::evm::revm::state::EvmState;
@@ -125,6 +125,14 @@ where
 
     fn update_entity(&mut self, updates: EntityUpdates) -> Result<Metered<()>, Self::Error> {
         Ok(self.golem.update_entity(updates)?)
+    }
+
+    fn delete_entity(
+        &mut self,
+        address: EntityAddress,
+        budget: Budget,
+    ) -> Result<EntityDeletion, Self::Error> {
+        Ok(self.golem.delete_entity(address, budget)?)
     }
 
     fn get_uncommitted_deltas(&self) -> Result<Vec<EntityUpdates>, Self::Error> {
@@ -472,7 +480,7 @@ fn log_purge(store: &HostStore, height: u64, commit: CommitId, report: PurgeRepo
         height,
         removed = report.removed,
         work = report.work,
-        work_limit = report.work_limit,
+        budget = report.budget,
         stopped_at = report.stopped_at.map(|key| tracing::field::display(B256::from(key))),
         expired_left,
         "block saved with its purge",
@@ -509,10 +517,10 @@ impl BlockSeals {
                     purged,
                 });
             // Last writer wins. Two executions can share a key and still differ,
-            // by a replaced transaction, another fee recipient or another list in
-            // the purge transaction, and then a lookup can return the other's
-            // root. That takes two different blocks at one height, such as two
-            // builds of one block.
+            // by a replaced transaction, another fee recipient, another gas limit
+            // or another list in the purge transaction, and then a lookup can
+            // return the other's root. That takes two different blocks at one
+            // height, such as two builds of one block.
             self.by_execution
                 .lock()
                 .expect("the seal registry's lock is never poisoned")

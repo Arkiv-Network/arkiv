@@ -1651,12 +1651,14 @@ dependencies = [
  "arkiv-golemdb",
  "arkiv-golemdb-state",
  "arkiv-interfaces",
+ "arkiv-reth-chainspec",
  "arkiv-reth-statemanager",
  "arkiv-tokenomics",
  "eyre",
  "metrics",
  "metrics-util",
  "reth-ethereum",
+ "serde_json",
  "tracing",
 ]
 

@@ -18,9 +18,9 @@ use arkiv_interfaces::entity::Entity;
 use arkiv_interfaces::entity_records::{self, RecordError};
 use arkiv_interfaces::primitives::EntityAddress;
 use arkiv_interfaces::statemanager::{
-    Commitment, EntityStore, EntityUpdates, ReadMode, StoredEntity,
+    Commitment, EntityDeletion, EntityStore, EntityUpdates, ReadMode, StoredEntity,
 };
-use arkiv_interfaces::store::{CellChange, CellName, Metered, Receipt, Store, StoreError};
+use arkiv_interfaces::store::{Budget, CellChange, CellName, Metered, Receipt, Store, StoreError};
 
 use crate::view::{GolemStateView, ViewError};
 
@@ -210,6 +210,26 @@ impl<S: Store> GolemStateView<S> {
         Ok(Metered::new((), receipt))
     }
 
+    fn delete_with_budget(
+        &mut self,
+        address: EntityAddress,
+        budget: Budget,
+    ) -> Result<EntityDeletion, EntityError> {
+        let Some(key) = entity_records::record_key(address) else {
+            return Err(EntityError::AccountKey(address));
+        };
+        match self.store.delete(self.branch, key, None, Some(budget)) {
+            Ok(deleted) => {
+                self.record(address, EntityUpdates::deletion(address));
+                Ok(EntityDeletion::Deleted {
+                    cost: deleted.receipt.cost,
+                })
+            }
+            Err(StoreError::OutOfBudget { spent }) => Ok(EntityDeletion::OverBudget { spent }),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn record(&mut self, address: EntityAddress, updates: EntityUpdates) {
         self.staged
             .entry(address)
@@ -245,6 +265,14 @@ impl<S: Store> EntityStore for GolemStateView<S> {
 
     fn update_entity(&mut self, updates: EntityUpdates) -> Result<Metered<()>, Self::Error> {
         self.update(updates).map_err(Into::into)
+    }
+
+    fn delete_entity(
+        &mut self,
+        address: EntityAddress,
+        budget: Budget,
+    ) -> Result<EntityDeletion, Self::Error> {
+        self.delete_with_budget(address, budget).map_err(Into::into)
     }
 
     fn get_uncommitted_deltas(&self) -> Result<Vec<EntityUpdates>, Self::Error> {
@@ -287,7 +315,7 @@ mod tests {
     use arkiv_interfaces::statemanager::AccountBalancesStore;
     use arkiv_interfaces::store::{ReadTarget, RecordKey};
 
-    use crate::view::tests::view;
+    use crate::view::tests::{priced_view, view};
 
     #[test]
     fn a_created_entity_reads_back_through_the_overlay() {
@@ -318,6 +346,41 @@ mod tests {
                 .value
                 .is_some()
         );
+    }
+
+    /// A deletion is made for its exact cost. For less, nothing changes and
+    /// what it spent stays within the budget.
+    #[test]
+    fn a_deletion_keeps_to_its_budget() {
+        let created = || {
+            let mut view = priced_view();
+            view.update(EntityUpdates::create(entity(1)))
+                .expect("create");
+            view
+        };
+        let cost = created()
+            .update(EntityUpdates::deletion([1; 32]))
+            .expect("delete")
+            .receipt
+            .cost;
+        let mut view = created();
+        let before = view.uncommitted_deltas();
+
+        let short = Budget(cost.0 - 1);
+        match view.delete_entity([1; 32], short) {
+            Ok(EntityDeletion::OverBudget { spent }) => assert!(spent.0 <= short.0),
+            other => panic!("{other:?}"),
+        }
+        let read = view.get([1; 32], ReadMode::ViewWithOverlay).expect("read");
+        assert_eq!(read.value, Some(entity(1)));
+        assert_eq!(view.uncommitted_deltas(), before);
+
+        assert_eq!(
+            view.delete_entity([1; 32], Budget(cost.0)),
+            Ok(EntityDeletion::Deleted { cost })
+        );
+        assert!(view.uncommitted_deltas()[0].delete, "not staged as deleted");
+        assert!(view.delete_entity([1; 32], Budget(cost.0)).is_err());
     }
 
     #[test]

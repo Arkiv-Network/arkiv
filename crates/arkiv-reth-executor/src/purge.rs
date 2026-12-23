@@ -1,33 +1,37 @@
 //! The purge step's engine: it removes the expired entities a [`PurgeStrategy`]
-//! lists, in order, within its work limit. It is the same for every strategy.
+//! lists, in order, within its budget. It is the same for every strategy.
 
 use std::collections::VecDeque;
 
-use arkiv_interfaces::gas::purge_cost;
 use arkiv_interfaces::primitives::{EntityAddress, Gas};
 use arkiv_interfaces::purge::{EXPIRES_AT, PurgeReport, PurgeStrategy, expired_filter};
-use arkiv_interfaces::statemanager::{EntityStore, EntityUpdates, ReadMode, StateView};
+use arkiv_interfaces::statemanager::{EntityDeletion, EntityStore, ReadMode, StateView};
 use arkiv_interfaces::store::{
-    BranchId, CommitId, Page, Query, Sort, SortDirection, Store, TypeId,
+    BranchId, Budget, CommitId, Page, Query, Sort, SortDirection, Store, TypeId,
 };
 use arkiv_reth_statemanager::{HostStore, host_manager};
 use reth_ethereum::evm::primitives::Database;
 
-/// Run `strategy` on the block's branch at `height`, over the parent's commit
-/// `base`. An account change, which a deletion never makes, fails the block.
+/// Run `strategy` on the branch of the block at `height` with `gas_limit`, over
+/// the parent's commit `base`. An account change, which a deletion never makes,
+/// fails the block.
 pub(crate) fn step<DB: Database>(
     store: &HostStore,
     branch: BranchId,
     base: CommitId,
     db: &mut DB,
     height: u64,
+    gas_limit: Gas,
     strategy: PurgeStrategy,
 ) -> Result<PurgeReport, String> {
-    let PurgeStrategy::ExpiryOrder { work_limit } = strategy;
+    let PurgeStrategy::ExpiryOrder {
+        max_block_gas_percent,
+    } = strategy;
     let mut view = host_manager(store, branch, db, crate::parent_ref(height))
         .map_err(|e| format!("open the purge's view: {e:?}"))?;
     let candidates = expired(store, base, height);
-    let report = remove_expired(&mut view, height, candidates, work_limit)?;
+    let purge_budget = purge_budget(gas_limit, max_block_gas_percent);
+    let report = remove_expired(&mut view, height, candidates, purge_budget)?;
     StateView::commit(&mut view).map_err(|e| format!("commit the purge: {e:?}"))?;
     let accounts = view
         .finish()
@@ -41,43 +45,52 @@ pub(crate) fn step<DB: Database>(
     Ok(report)
 }
 
-/// Remove `candidates` in order, until one would go past `work_limit`. One that
-/// this block's transactions deleted or extended is skipped at no cost.
+/// The most gas a block's purge may use: `percent` of its `gas_limit`, rounded
+/// down.
+fn purge_budget(gas_limit: Gas, percent: u8) -> Gas {
+    let budget = u128::from(gas_limit) * u128::from(percent) / 100;
+    Gas::try_from(budget).unwrap_or(gas_limit)
+}
+
+/// Remove `candidates` in order, each for at most what is left of
+/// `purge_budget`, until one costs more. One that this block's transactions
+/// already removed is skipped at no cost, even if they created a new entity
+/// under its key.
 pub(crate) fn remove_expired<V: EntityStore>(
     view: &mut V,
     height: u64,
     candidates: impl IntoIterator<Item = Result<EntityAddress, String>>,
-    work_limit: Gas,
+    purge_budget: Gas,
 ) -> Result<PurgeReport, String> {
     let mut report = PurgeReport {
-        work_limit,
+        budget: purge_budget,
         ..PurgeReport::default()
     };
     for key in candidates {
         let key = key?;
-        let Some(entity) = view
-            .get_entity(key, ReadMode::ViewWithOverlay)
+        let still_expired = view
+            .get_entity_system_fields(key, ReadMode::ViewWithOverlay)
             .map_err(|e| format!("read a purge candidate: {e:?}"))?
             .into_value()
-        else {
-            continue;
-        };
-        if entity.expires_at > height {
+            .is_some_and(|stored| stored.entity.expires_at <= height);
+        if !still_expired {
             continue;
         }
-        let cost = purge_cost(entity.indexed_attribute_count());
-        let Some(work) = report
-            .work
-            .checked_add(cost)
-            .filter(|work| *work <= work_limit)
-        else {
-            report.stopped_at = Some(key);
-            break;
-        };
-        view.update_entity(EntityUpdates::deletion(key))
-            .map_err(|e| format!("delete an expired entity: {e:?}"))?;
-        report.work = work;
-        report.removed += 1;
+        let left = Budget(purge_budget.saturating_sub(report.work));
+        match view
+            .delete_entity(key, left)
+            .map_err(|e| format!("delete an expired entity: {e:?}"))?
+        {
+            EntityDeletion::Deleted { cost } => {
+                report.work += cost.0;
+                report.removed += 1;
+            }
+            EntityDeletion::OverBudget { spent } => {
+                report.work += spent.0;
+                report.stopped_at = Some(key);
+                break;
+            }
+        }
     }
     Ok(report)
 }
@@ -138,7 +151,8 @@ mod tests {
     use arkiv_golemdb_state::GolemStateView;
     use arkiv_interfaces::entity::{Attribute, AttributeValue, CreationFlags, Entity};
     use arkiv_interfaces::primitives::Hash;
-    use arkiv_interfaces::statemanager::BlockRef;
+    use arkiv_interfaces::statemanager::{BlockRef, EntityUpdates};
+    use arkiv_interfaces::store::{RecordKey, StoreError};
 
     /// The height the tests purge at.
     const HEIGHT: u64 = 10;
@@ -176,7 +190,11 @@ mod tests {
 
     /// A GolemDB store holding `entities`, committed.
     fn store_with(entities: impl IntoIterator<Item = Entity>) -> HostStore {
-        let store = crate::tests::host_store(1);
+        with_entities(crate::tests::host_store(1), entities)
+    }
+
+    /// `store` with `entities` added, committed.
+    fn with_entities(store: HostStore, entities: impl IntoIterator<Item = Entity>) -> HostStore {
         let branch = store.begin(None).expect("begin");
         let mut view = view_on(&store, branch);
         for entity in entities {
@@ -195,62 +213,96 @@ mod tests {
             .is_some()
     }
 
+    /// What GolemDB charges to delete entity `key`, read from the receipt of a
+    /// deletion on a branch of its own.
+    fn deletion_cost(store: &HostStore, key: u8) -> Gas {
+        let branch = store.begin(None).expect("begin");
+        let deleted = store
+            .delete(branch, RecordKey([key; 32]), None, None)
+            .expect("delete");
+        store.discard(branch).expect("discard");
+        deleted.receipt.cost.0
+    }
+
     fn keys(keys: &[u8]) -> Vec<Result<EntityAddress, String>> {
         keys.iter().map(|key| Ok([*key; 32])).collect()
     }
 
-    /// Candidates go in the order given, not key order. One that exactly fills
-    /// the work limit is removed; the step stops at the next and the rest stay.
+    /// What counts against the budget is what GolemDB charges. A deletion that
+    /// exactly fills it is made. The next one is not, and ends the purge even
+    /// if a later one would fit.
     #[test]
-    fn candidates_are_removed_in_order_until_one_does_not_fit() {
+    fn deletions_stop_at_the_first_that_does_not_fit_the_budget() {
         let store = store_with([
             entity(1, HEIGHT, 0),
             entity(2, HEIGHT, 2),
             entity(3, HEIGHT, 0),
         ]);
+        let first = deletion_cost(&store, 3);
+        let both = first + deletion_cost(&store, 2);
+        assert!(deletion_cost(&store, 1) < both - first, "1 is the cheaper");
+
         let mut view = view(&store);
-        let limit = purge_cost(0) + purge_cost(2);
-
-        let report = remove_expired(&mut view, HEIGHT, keys(&[3, 2, 1]), limit).unwrap();
-
+        let report = remove_expired(&mut view, HEIGHT, keys(&[3, 2, 1]), both).unwrap();
         assert_eq!(
             report,
             PurgeReport {
                 removed: 2,
-                work: limit,
-                work_limit: limit,
+                work: both,
+                budget: both,
                 stopped_at: Some([1; 32]),
             }
         );
         assert!(!stored(&view, 3) && !stored(&view, 2));
-        assert!(stored(&view, 1), "removed past the work limit");
+        assert!(stored(&view, 1), "removed past the budget");
 
         let mut view = self::view(&store);
-        let report = remove_expired(&mut view, HEIGHT, keys(&[1, 2, 3]), limit - 1).unwrap();
+        let report = remove_expired(&mut view, HEIGHT, keys(&[3, 2, 1]), both - 1).unwrap();
         assert_eq!((report.removed, report.stopped_at), (1, Some([2; 32])));
-        assert!(stored(&view, 3), "skipped ahead to one that fits");
+        assert!(stored(&view, 2), "removed past the budget");
+        assert!(stored(&view, 1), "skipped ahead to one that fits");
+        // What GolemDB charged for the one that did not fit counts too.
+        let left = Budget(both - 1 - first);
+        let branch = store.begin(None).expect("begin");
+        let spent = match store.delete(branch, RecordKey([2; 32]), None, Some(left)) {
+            Err(StoreError::OutOfBudget { spent }) => spent.0,
+            other => panic!("{other:?}"),
+        };
+        assert!(spent > 0, "the refusal was free");
+        assert_eq!(report.work, first + spent);
     }
 
-    /// A candidate already gone, or not expired, costs nothing and is left as
-    /// it is.
+    /// The old purge transaction runs first and may have removed a candidate,
+    /// and a prefilled entity's key can then be created again. Neither uses the
+    /// budget, stops the purge or loses the new entity.
     #[test]
-    fn gone_and_unexpired_candidates_are_skipped() {
-        let store = store_with([entity(1, HEIGHT + 1, 0), entity(2, HEIGHT, 0)]);
+    fn a_candidate_the_block_already_removed_is_skipped() {
+        let store = store_with([1, 2, 3].map(|key| entity(key, HEIGHT, 0)));
+        let cost = deletion_cost(&store, 3);
         let mut view = view(&store);
+        for change in [
+            EntityUpdates::deletion([1; 32]),
+            EntityUpdates::deletion([2; 32]),
+            EntityUpdates::create(entity(2, HEIGHT + 1, 0)),
+        ] {
+            view.update_entity(change).expect("the block's change");
+        }
 
-        let report = remove_expired(&mut view, HEIGHT, keys(&[9, 1, 2]), purge_cost(0)).unwrap();
+        // The new entity comes while the budget could still pay for deleting it,
+        // the one that is gone when nothing is left.
+        let report = remove_expired(&mut view, HEIGHT, keys(&[2, 3, 1]), cost).unwrap();
 
         assert_eq!(
             report,
             PurgeReport {
                 removed: 1,
-                work: purge_cost(0),
-                work_limit: purge_cost(0),
+                work: cost,
+                budget: cost,
                 stopped_at: None,
             }
         );
-        assert!(stored(&view, 1), "removed an entity that has not expired");
-        assert!(!stored(&view, 2));
+        assert!(stored(&view, 2), "removed an entity that has not expired");
+        assert!(!stored(&view, 3));
     }
 
     #[test]
@@ -263,54 +315,40 @@ mod tests {
         assert_eq!(
             report,
             PurgeReport {
-                work_limit: Gas::MAX,
+                budget: Gas::MAX,
                 ..PurgeReport::default()
             }
         );
         assert!(stored(&view, 1));
     }
 
-    /// Build block 1 over `store` with `purge`, and save it.
-    fn save_block_one(store: &HostStore, purge: Option<PurgeStrategy>) {
+    /// Build block `height` over `store` with `purge`, and save it.
+    fn save_block(store: &HostStore, height: u64, gas_limit: Gas, purge: Option<PurgeStrategy>) {
         use alloy_evm::Evm;
         use arkiv_reth_statemanager::{BlockSeals, ExecutionKey};
 
         let seals = std::sync::Arc::new(BlockSeals::default());
-        crate::tests::sealing_evm_with(store, &seals, purge).finish();
+        let mut evm = crate::tests::sealing_evm_with(store, &seals, purge);
+        let block = &mut evm.inner.ctx_mut().block;
+        block.number = alloy_primitives::U256::from(height);
+        block.gas_limit = gas_limit;
+        evm.finish();
         let root = seals
-            .root_of(&ExecutionKey::new(1, vec![]))
-            .expect("block 1 is sealed");
+            .root_of(&ExecutionKey::new(height, vec![]))
+            .expect("the block is sealed");
+        let hash = [u8::try_from(height).expect("a low block"); 32];
         seals
-            .adopt(store, 1, [1; 32], root, &[])
+            .adopt(store, height, hash, root, &[])
             .expect("adopt")
-            .expect("block 1 is saved");
-    }
-
-    /// Which of two expired entities are still stored once block 1 is built
-    /// with `purge` and saved. Entity 2 is created last and expires first.
-    fn stored_after_block_one(purge: Option<PurgeStrategy>) -> Vec<u8> {
-        let store = store_with([entity(1, 1, 0), entity(2, 0, 0)]);
-        save_block_one(&store, purge);
-        let view = view(&store);
-        [1, 2]
-            .into_iter()
-            .filter(|key| stored(&view, *key))
-            .collect()
+            .expect("the block is saved");
     }
 
     /// With no strategy in the genesis file, the step removes nothing.
     #[test]
     fn without_a_strategy_the_step_removes_nothing() {
-        assert_eq!(stored_after_block_one(None), [1, 2]);
-    }
-
-    /// With work for one entity, the step removes the one that expired first.
-    #[test]
-    fn with_expiry_order_the_step_removes_the_oldest_expiry() {
-        let expiry_order = PurgeStrategy::ExpiryOrder {
-            work_limit: purge_cost(0),
-        };
-        assert_eq!(stored_after_block_one(Some(expiry_order)), [1]);
+        let store = store_with([entity(1, 1, 0)]);
+        save_block(&store, 1, Gas::MAX, None);
+        assert!(stored(&view(&store), 1));
     }
 
     /// A saved block's purge goes into the node's metrics: what it removed,
@@ -319,16 +357,17 @@ mod tests {
     fn a_saved_block_records_its_purge_in_metrics() {
         use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
-        // Two expired entities and work for one, so one is left.
+        // Two expired entities and a budget for one, so one is left.
         let store = store_with([entity(1, 1, 0), entity(2, 1, 0)]);
+        let one = deletion_cost(&store, 1);
         let expiry_order = PurgeStrategy::ExpiryOrder {
-            work_limit: purge_cost(0),
+            max_block_gas_percent: 100,
         };
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
 
         metrics::with_local_recorder(&recorder, || {
-            save_block_one(&store, Some(expiry_order));
+            save_block(&store, 1, one, Some(expiry_order));
         });
 
         let recorded: std::collections::HashMap<String, DebugValue> = snapshotter
@@ -341,7 +380,7 @@ mod tests {
             recorded,
             [
                 ("arkiv_purge_removed_total", DebugValue::Counter(1)),
-                ("arkiv_purge_work_total", DebugValue::Counter(purge_cost(0))),
+                ("arkiv_purge_work_total", DebugValue::Counter(one)),
                 ("arkiv_purge_expired_left", DebugValue::Gauge(1.0.into())),
             ]
             .into_iter()
@@ -376,5 +415,64 @@ mod tests {
         expected.sort_by_key(|key| expires_at(*key));
         let expected: Vec<EntityAddress> = expected.iter().map(|key| [*key; 32]).collect();
         assert_eq!(listed, expected);
+    }
+
+    /// The budget is a share of the block's own gas limit, and a block starts
+    /// where the one before it stopped.
+    #[test]
+    fn each_block_spends_its_budget_on_the_backlog() {
+        // Created in key order, expiring in the reverse order.
+        let store = store_with([entity(1, 3, 0), entity(2, 2, 0), entity(3, 1, 0)]);
+        let half = Some(PurgeStrategy::ExpiryOrder {
+            max_block_gas_percent: 50,
+        });
+        let one = 2 * deletion_cost(&store, 1);
+        let left = || [1, 2, 3].map(|key| stored(&view(&store), key));
+
+        save_block(&store, 1, one - 2, half);
+        assert_eq!(left(), [true, true, true], "the budget is short by 1");
+        save_block(&store, 2, one, half);
+        assert_eq!(left(), [true, true, false]);
+        save_block(&store, 3, 2 * one, half);
+        assert_eq!(left(), [false, false, false]);
+    }
+
+    /// At the prices and gas limit of every genesis file in the repository, the
+    /// smallest budget covers the largest entity, so none blocks the purge, and
+    /// no deletion is free, so the budget does limit it.
+    #[test]
+    fn the_smallest_budget_covers_the_largest_entity() {
+        use arkiv_golemdb::{GolemDbConfig, GolemDbStore};
+        use arkiv_interfaces::constants::ENTITY_MAX_ATTRIBUTES;
+        use arkiv_reth_chainspec::{ArkivChainSpec, host_metering_schema};
+
+        for genesis in [
+            include_str!("../../../genesis/dev.json"),
+            include_str!("../../../genesis/example.json"),
+        ] {
+            let spec = ArkivChainSpec::from_genesis(serde_json::from_str(genesis).unwrap())
+                .expect("a valid genesis file");
+            let config = GolemDbConfig {
+                genesis: spec.golemdb().expect("GolemDB settings").clone(),
+                segments: vec![],
+                host_schemas: vec![host_metering_schema()],
+            };
+            let store = GolemDbStore::open_memory(&config).expect("open GolemDB");
+            let largest = entity(1, HEIGHT, ENTITY_MAX_ATTRIBUTES);
+            let smallest = entity(2, HEIGHT, 0);
+            let store = with_entities(std::sync::Arc::new(store), [largest, smallest]);
+
+            let cost = deletion_cost(&store, 1);
+            let budget = purge_budget(spec.inner().genesis().gas_limit, 1);
+            assert!(cost <= budget, "{cost} is more than {budget}");
+            assert!(deletion_cost(&store, 2) > 0, "a free deletion");
+        }
+    }
+
+    #[test]
+    fn the_purge_budget_is_rounded_down_and_never_overflows() {
+        assert_eq!(purge_budget(60_000_000, 40), 24_000_000);
+        assert_eq!(purge_budget(199, 1), 1);
+        assert_eq!(purge_budget(Gas::MAX, 100), Gas::MAX);
     }
 }

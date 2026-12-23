@@ -11,10 +11,10 @@ pub enum PurgeStrategy {
     /// Removes the oldest expiry first, and entities with the same expiry in
     /// creation order. Finding them reads every expired entity stored.
     ExpiryOrder {
-        /// The most work per block, in [`purge_cost`](crate::gas::purge_cost)
-        /// units, not block gas. An entity that costs more stops the purge
-        /// there until something else removes it.
-        work_limit: Gas,
+        /// The most gas the purge may use in a block, as a percentage of the
+        /// block's gas limit, from 1 to 100. An entity that costs more stops
+        /// the purge there.
+        max_block_gas_percent: u8,
     },
 }
 
@@ -23,11 +23,11 @@ pub enum PurgeStrategy {
 pub struct PurgeReport {
     /// How many entities it removed.
     pub removed: u64,
-    /// What removing them cost, in the unit of [`purge_cost`](crate::gas::purge_cost).
+    /// The gas GolemDB charged for it, also for the one that did not fit.
     pub work: Gas,
-    /// The most work it was allowed.
-    pub work_limit: Gas,
-    /// The first entity that did not fit what was left of the work limit.
+    /// The most gas it could use.
+    pub budget: Gas,
+    /// The first entity that did not fit what was left of the budget.
     /// `None` when the strategy's entities ran out first.
     pub stopped_at: Option<EntityAddress>,
 }

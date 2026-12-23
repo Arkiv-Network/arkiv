@@ -77,7 +77,7 @@
 pub mod arkiv;
 /// ABI op decoding: `execute(Operation[])` calldata → the spec's `Op`s.
 pub mod decode;
-/// Removing the expired entities a strategy lists, within its work limit: the
+/// Removing the expired entities a strategy lists, within its budget: the
 /// purge step's engine.
 mod purge;
 /// Revert-payload encoding: `RevertReason` / `DecodeError` → Solidity error data.
@@ -581,8 +581,17 @@ where
             return Ok(None);
         };
         let store = self.store.clone();
-        let report = purge::step(&store, branch, base, self.inner.db_mut(), height, strategy)
-            .map_err(|e| EVMError::Custom(format!("purge step: {e}")))?;
+        let gas_limit = self.inner.block().gas_limit;
+        let report = purge::step(
+            &store,
+            branch,
+            base,
+            self.inner.db_mut(),
+            height,
+            gas_limit,
+            strategy,
+        )
+        .map_err(|e| EVMError::Custom(format!("purge step: {e}")))?;
         // Once per execution, and a block can execute several times. The block
         // that is saved logs its purge once, at info.
         tracing::debug!(
@@ -591,7 +600,7 @@ where
             branch_id = branch.0,
             removed = report.removed,
             work = report.work,
-            work_limit = report.work_limit,
+            budget = report.budget,
             stopped_at = report.stopped_at.map(|key| tracing::field::display(alloy_primitives::B256::from(key))),
             "purge step ran",
         );
