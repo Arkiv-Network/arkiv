@@ -7,7 +7,9 @@ use arkiv_interfaces::gas::purge_cost;
 use arkiv_interfaces::primitives::{EntityAddress, Gas};
 use arkiv_interfaces::purge::{EXPIRES_AT, PurgeReport, PurgeStrategy, expired_filter};
 use arkiv_interfaces::statemanager::{EntityStore, EntityUpdates, ReadMode, StateView};
-use arkiv_interfaces::store::{BranchId, CommitId, Page, Query, Store};
+use arkiv_interfaces::store::{
+    BranchId, CommitId, Page, Query, Sort, SortDirection, Store, TypeId,
+};
 use arkiv_reth_statemanager::{HostStore, host_manager};
 use reth_ethereum::evm::primitives::Database;
 
@@ -21,7 +23,7 @@ pub(crate) fn step<DB: Database>(
     height: u64,
     strategy: PurgeStrategy,
 ) -> Result<PurgeReport, String> {
-    let PurgeStrategy::CreationOrder { work_limit } = strategy;
+    let PurgeStrategy::ExpiryOrder { work_limit } = strategy;
     let mut view = host_manager(store, branch, db, crate::parent_ref(height))
         .map_err(|e| format!("open the purge's view: {e:?}"))?;
     let candidates = expired(store, base, height);
@@ -84,9 +86,10 @@ pub(crate) fn remove_expired<V: EntityStore>(
 /// larger page fails.
 const PAGE: u64 = 100;
 
-/// The `creation_order` strategy's candidates: entities whose expiry block is
-/// at most `height`, as commit `at` lists them, in the same order on every
-/// node. Read a page at a time, only as far as the engine takes them.
+/// The `expiry_order` strategy's candidates: entities whose expiry block is at
+/// most `height` in commit `at`, the oldest expiry first and ties in creation
+/// order. Read a page at a time, only as far as the engine takes them; each
+/// page reads every expired entity stored.
 pub(crate) fn expired(
     store: &HostStore,
     at: CommitId,
@@ -94,7 +97,11 @@ pub(crate) fn expired(
 ) -> impl Iterator<Item = Result<EntityAddress, String>> + '_ {
     let mut query = Query {
         filter: expired_filter(height),
-        sort: None,
+        sort: Some(Sort {
+            cell: EXPIRES_AT.into(),
+            type_id: TypeId::U64,
+            direction: SortDirection::Ascending,
+        }),
         page: Page {
             offset: 0,
             limit: PAGE,
@@ -279,37 +286,31 @@ mod tests {
             .expect("block 1 is saved");
     }
 
-    /// Whether entity 1, which expires at block 1, is still stored once block
-    /// 1 is built with `purge` and saved.
-    fn stored_after_block_one(purge: Option<PurgeStrategy>) -> bool {
-        use arkiv_interfaces::store::{ReadTarget, RecordKey};
-
-        let store = store_with([entity(1, 1, 0)]);
+    /// Which of two expired entities are still stored once block 1 is built
+    /// with `purge` and saved. Entity 2 is created last and expires first.
+    fn stored_after_block_one(purge: Option<PurgeStrategy>) -> Vec<u8> {
+        let store = store_with([entity(1, 1, 0), entity(2, 0, 0)]);
         save_block_one(&store, purge);
-        store
-            .get(
-                ReadTarget::Commit(store.head()),
-                RecordKey([1; 32]),
-                None,
-                None,
-            )
-            .expect("read")
-            .into_value()
-            .is_some()
+        let view = view(&store);
+        [1, 2]
+            .into_iter()
+            .filter(|key| stored(&view, *key))
+            .collect()
     }
 
     /// With no strategy in the genesis file, the step removes nothing.
     #[test]
     fn without_a_strategy_the_step_removes_nothing() {
-        assert!(stored_after_block_one(None));
+        assert_eq!(stored_after_block_one(None), [1, 2]);
     }
 
+    /// With work for one entity, the step removes the one that expired first.
     #[test]
-    fn with_creation_order_the_step_removes_an_expired_entity() {
-        let creation_order = PurgeStrategy::CreationOrder {
+    fn with_expiry_order_the_step_removes_the_oldest_expiry() {
+        let expiry_order = PurgeStrategy::ExpiryOrder {
             work_limit: purge_cost(0),
         };
-        assert!(!stored_after_block_one(Some(creation_order)));
+        assert_eq!(stored_after_block_one(Some(expiry_order)), [1]);
     }
 
     /// A saved block's purge goes into the node's metrics: what it removed,
@@ -320,14 +321,14 @@ mod tests {
 
         // Two expired entities and work for one, so one is left.
         let store = store_with([entity(1, 1, 0), entity(2, 1, 0)]);
-        let creation_order = PurgeStrategy::CreationOrder {
+        let expiry_order = PurgeStrategy::ExpiryOrder {
             work_limit: purge_cost(0),
         };
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
 
         metrics::with_local_recorder(&recorder, || {
-            save_block_one(&store, Some(creation_order));
+            save_block_one(&store, Some(expiry_order));
         });
 
         let recorded: std::collections::HashMap<String, DebugValue> = snapshotter
@@ -349,16 +350,20 @@ mod tests {
         );
     }
 
-    /// `creation_order` lists each entity expired at the height once, in the
-    /// order created, not key order, across pages, and none that expires later.
+    /// `expiry_order` lists each entity expired at the height once, the oldest
+    /// expiry first and ties in the order created, not key order, across pages,
+    /// and none that expires later.
     #[test]
-    fn creation_order_lists_every_expired_entity_across_pages() {
+    fn expiry_order_lists_every_expired_entity_across_pages() {
         let expired_count = u8::try_from(PAGE).unwrap() + 20;
-        let created: Vec<u8> = (1..=expired_count).rev().collect();
+        let expires_at = |key: u8| HEIGHT - u64::from(key % 3);
+        // Odd keys, then even ones: neither ascending nor descending.
+        let (odd, even): (Vec<u8>, Vec<u8>) = (1..=expired_count).partition(|key| key % 2 == 1);
+        let created = [odd, even].concat();
         let store = store_with(
             created
                 .iter()
-                .map(|key| entity(*key, HEIGHT - u64::from(key % 2), 0))
+                .map(|key| entity(*key, expires_at(*key), 0))
                 .chain([entity(expired_count + 1, HEIGHT + 1, 0)]),
         );
 
@@ -366,7 +371,10 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
 
-        let expected: Vec<EntityAddress> = created.iter().map(|key| [*key; 32]).collect();
+        let mut expected = created;
+        // A stable sort: ties keep the order created.
+        expected.sort_by_key(|key| expires_at(*key));
+        let expected: Vec<EntityAddress> = expected.iter().map(|key| [*key; 32]).collect();
         assert_eq!(listed, expected);
     }
 }
