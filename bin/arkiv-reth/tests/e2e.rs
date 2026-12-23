@@ -2985,10 +2985,10 @@ async fn a_bad_arkiv_section_stops_the_node() {
     let mut unknown_strategy = genesis_json();
     unknown_strategy["config"]["arkiv"] = arkiv_section("keccak-256");
     unknown_strategy["config"]["arkiv"]["purge"] =
-        serde_json::json!({ "strategy": "sweep", "work_limit": 1 });
-    let mut no_work_limit = genesis_json();
-    no_work_limit["config"]["arkiv"] = arkiv_section("keccak-256");
-    no_work_limit["config"]["arkiv"]["purge"] = serde_json::json!({ "strategy": "expiry_order" });
+        serde_json::json!({ "strategy": "sweep", "max_block_gas_percent": 1 });
+    let mut no_budget = genesis_json();
+    no_budget["config"]["arkiv"] = arkiv_section("keccak-256");
+    no_budget["config"]["arkiv"]["purge"] = serde_json::json!({ "strategy": "expiry_order" });
     for (genesis, expected) in [
         (genesis_json(), "no config.arkiv.golemdb"),
         (top_level, "no config.arkiv.golemdb"),
@@ -3003,7 +3003,7 @@ async fn a_bad_arkiv_section_stops_the_node() {
             unknown_strategy,
             "unknown variant `sweep`, expected `expiry_order`",
         ),
-        (no_work_limit, "missing field `work_limit`"),
+        (no_budget, "missing field `max_block_gas_percent`"),
     ] {
         let genesis_path = genesis_file(&genesis);
         let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))

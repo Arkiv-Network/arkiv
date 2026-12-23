@@ -14,32 +14,34 @@ use arkiv_harness::{
     ArkivClient, DEV_CHAIN_ID, DEV_KEY_0, EntityCreationNonce, Node, NodeBuilder, connect,
     connect_reader, derive_entity_address, hex_quantity,
 };
-use arkiv_interfaces::gas::purge_cost;
 use serde_json::{Value, json};
 
 const READY: Duration = Duration::from_secs(120);
 
 /// How many entities, each with no indexed attribute, one block's purge step
-/// may remove: its work limit.
+/// may remove.
 const STEP_ENTITIES: u64 = 4;
 
 /// Entities sharing one expiry block: more than the old purge takes in a block,
-/// so the step finds more expired entities than its work limit covers.
+/// so the step finds more expired entities than its budget covers.
 const ENTITY_COUNT: u64 = 2 * MAX_PURGE_KEYS as u64;
 
 /// The entities' lifetime, in blocks.
 const LIFETIME: u64 = 8;
 
-/// The dev chain with a purge strategy on, written into `dir`.
+/// The dev chain with a purge strategy on, written into `dir`. Its budget
+/// covers [`STEP_ENTITIES`]: the dev chain charges next to nothing for a
+/// deletion, so its price is raised until one more does not fit.
 fn genesis_with_purge(dir: &Path) -> PathBuf {
     let dev = concat!(env!("CARGO_MANIFEST_DIR"), "/../../genesis/dev.json");
     let mut genesis: Value =
         serde_json::from_str(&std::fs::read_to_string(dev).expect("read the dev genesis"))
             .expect("parse the dev genesis");
-    genesis["config"]["arkiv"]["purge"] = json!({
-        "strategy": "expiry_order",
-        "work_limit": STEP_ENTITIES * purge_cost(0),
-    });
+    let gas_limit = hex_quantity(&genesis["gasLimit"]);
+    let arkiv = &mut genesis["config"]["arkiv"];
+    arkiv["purge"] = json!({ "strategy": "expiry_order", "max_block_gas_percent": 1 });
+    arkiv["golemdb"]["metering"]["weights"]["write.record.delete"] =
+        json!(gas_limit / 100 / (STEP_ENTITIES + 1));
     let path = dir.join("genesis.json");
     std::fs::write(&path, genesis.to_string()).expect("write the genesis");
     path
@@ -150,7 +152,7 @@ struct Removed {
 
 /// With a purge strategy on, a producer and a follower agree on every block,
 /// also across a follower restart, until no expired entity is left. In the
-/// expiry block the step removes exactly what its work limit covers, in some
+/// expiry block the step removes exactly what its budget covers, in some
 /// block both purges remove entities, and the producer's log matches the chain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_producer_and_a_follower_purge_alike_with_a_strategy_on() {

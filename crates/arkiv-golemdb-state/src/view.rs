@@ -224,6 +224,13 @@ pub(crate) mod tests {
 
     /// A fresh GolemDB in memory, with Arkiv's limits and no prices.
     pub(crate) fn store() -> GolemDbStore {
+        store_priced_at(0)
+    }
+
+    /// [`store`], with every price set to `weight`.
+    fn store_priced_at(weight: u64) -> GolemDbStore {
+        let mut pricing = PricingConfig::zero();
+        pricing.weights.values_mut().for_each(|w| *w = weight);
         let limit = |bytes: usize| u32::try_from(bytes).unwrap();
         let genesis = Genesis::new(
             HashAlgorithm::Keccak256,
@@ -238,7 +245,7 @@ pub(crate) mod tests {
             },
             0,
             None,
-            PricingConfig::zero(),
+            pricing,
         );
         GolemDbStore::open_memory(&GolemDbConfig {
             genesis,
@@ -250,6 +257,11 @@ pub(crate) mod tests {
 
     pub(crate) fn view() -> GolemStateView<GolemDbStore> {
         view_on(&store())
+    }
+
+    /// [`view`], over a store that charges 1 for every step of a call.
+    pub(crate) fn priced_view() -> GolemStateView<GolemDbStore> {
+        view_on(&store_priced_at(1))
     }
 
     /// A view on a new branch of `store`'s head.

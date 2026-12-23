@@ -13,7 +13,7 @@ use crate::entity::{Attribute, CreationFlags, Entity};
 use crate::primitives::{
     BlockNumber, EntityAddress, EntityCreationNonce, Hash, UserAddress, UserBalance, UserNonce,
 };
-use crate::store::{Metered, RecordMeta};
+use crate::store::{Budget, CostUnits, Metered, RecordMeta};
 
 /// A 32-byte commitment over a store's contents.
 pub type Commitment = [u8; 32];
@@ -192,6 +192,16 @@ pub struct StoredEntity {
     pub meta: RecordMeta,
 }
 
+/// What [`EntityStore::delete_entity`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntityDeletion {
+    /// The entity is gone, and deleting it cost this.
+    Deleted { cost: CostUnits },
+    /// The deletion costs more than its budget, so the entity is untouched.
+    /// `spent` is what finding that out cost, at most the budget.
+    OverBudget { spent: CostUnits },
+}
+
 /// The entities: [`EntityAddress`] → [`Entity`].
 ///
 /// Reads and writes return what they cost, a read that finds nothing
@@ -241,6 +251,13 @@ pub trait EntityStore {
     /// The receipt covers every store call the update made, its own read
     /// included. Errors do not roll back writes: that is what a frame is for.
     fn update_entity(&mut self, updates: EntityUpdates) -> Result<Metered<()>, Self::Error>;
+
+    /// Delete the entity, which must exist, if that costs at most `budget`.
+    fn delete_entity(
+        &mut self,
+        address: EntityAddress,
+        budget: Budget,
+    ) -> Result<EntityDeletion, Self::Error>;
 
     /// One net-against-base entry per touched entity, ascending.
     fn get_uncommitted_deltas(&self) -> Result<Vec<EntityUpdates>, Self::Error>;
