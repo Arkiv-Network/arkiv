@@ -503,9 +503,8 @@ async fn create_ranked_entities(
         .collect()
 }
 
-/// The page after `page` of `query`: `options` with its cursor. A cursor is
-/// bound to its page's block without carrying it, so the request names that
-/// block; left to the tip, it is refused once the chain has moved on.
+/// The page after `page` of `query`: `options` with its cursor. A cursor
+/// carries its page's block, so the request need not name it.
 async fn next_page(
     client: &ArkivClient<impl Provider>,
     query: &str,
@@ -513,7 +512,6 @@ async fn next_page(
     page: &serde_json::Value,
 ) -> serde_json::Value {
     options["cursor"] = page["cursor"].clone();
-    options["atBlock"] = page["blockNumber"].clone();
     client
         .query_raw(query, options)
         .await
@@ -1454,13 +1452,41 @@ async fn cursors_page_through_the_matches_over_a_live_node() {
     assert_eq!(ordered_keys(&rest), keys(&[1]));
     assert!(rest.get("cursor").is_none());
 
-    // The next block takes the first page's state with it. The cursor is then
-    // refused, not answered from the new head: with its block named, that
-    // block is unavailable, and left to the tip, the cursor is not the tip's.
+    // Naming the cursor's own block as well changes nothing. Naming another
+    // is refused: a cursor is not carried to a block it was not issued at.
     let first = client
         .query_raw("*", two.clone())
         .await
         .expect("the first page");
+    let mut with_its_block = two.clone();
+    with_its_block["cursor"] = first["cursor"].clone();
+    with_its_block["atBlock"] = first["blockNumber"].clone();
+    let named = client
+        .query_raw("*", with_its_block.clone())
+        .await
+        .expect("the next page, its block named");
+    assert_eq!(
+        result_keys(&named),
+        result_keys(&next_page(&client, "*", two.clone(), &first).await),
+        "the cursor alone reads the page its block gives"
+    );
+    let mut with_another_block = with_its_block;
+    with_another_block["atBlock"] =
+        format!("{:#x}", hex_quantity(&first["blockNumber"]) - 1).into();
+    let refused = client
+        .query_raw("*", with_another_block)
+        .await
+        .expect_err("a cursor at a block it was not issued at")
+        .to_string();
+    assert!(
+        refused.contains(&rpc_error_codes::CURSOR_ERROR.to_string()),
+        "got: {refused}"
+    );
+
+    // After the next block, the first page's block is no longer the head, so
+    // GolemDB cannot query it. The cursor is refused, not answered from the
+    // new head, and refused for what is wrong: its block is unavailable,
+    // whether the request names that block or leaves the cursor to.
     mine_block(&client).await;
     // A read at the tip waits for the store to commit the new block. Until
     // then the store still holds the first page's state.
@@ -1468,20 +1494,17 @@ async fn cursors_page_through_the_matches_over_a_live_node() {
     let mut at_its_block = two.clone();
     at_its_block["cursor"] = first["cursor"].clone();
     at_its_block["atBlock"] = first["blockNumber"].clone();
-    let mut at_the_tip = two;
-    at_the_tip["cursor"] = first["cursor"].clone();
-    for (options, code) in [
-        (at_its_block, rpc_error_codes::BLOCK_UNAVAILABLE),
-        (at_the_tip, rpc_error_codes::CURSOR_ERROR),
-    ] {
+    let mut cursor_alone = two;
+    cursor_alone["cursor"] = first["cursor"].clone();
+    for options in [at_its_block, cursor_alone] {
         let refused = client
             .query_raw("*", options.clone())
             .await
-            .expect_err("a cursor from a block that is gone")
+            .expect_err("a cursor from a block that is no longer the head")
             .to_string();
         assert!(
-            refused.contains(&code.to_string()),
-            "{options} should be {code}, got: {refused}"
+            refused.contains(&rpc_error_codes::BLOCK_UNAVAILABLE.to_string()),
+            "{options} should be refused as unavailable, got: {refused}"
         );
     }
 }

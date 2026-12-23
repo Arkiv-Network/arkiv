@@ -37,7 +37,8 @@ pub struct QueryOptions {
     #[serde(default, deserialize_with = "de_u64_flexible")]
     pub offset: Option<u64>,
     /// Opaque cursor from the previous page, bound to its query, block and
-    /// projection. Clients must not parse it.
+    /// projection. It names that block, so `at_block` may be left out with
+    /// it. Clients must not parse it.
     pub cursor: Option<String>,
 }
 
