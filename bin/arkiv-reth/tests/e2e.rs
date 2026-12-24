@@ -2049,6 +2049,134 @@ async fn expired_entity_is_physically_purged() {
     );
 }
 
+/// Every method that runs transactions works at the head and is refused at a
+/// past block, named by number or by hash: GolemDB runs them on its head only,
+/// so an answer would be the latest state's. Balances and transaction counts
+/// run nothing, and read a past block as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_at_a_past_block_are_refused_and_balances_are_not() {
+    use serde_json::{Value, json};
+
+    let builder = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))
+        .mine_on_transaction()
+        .http_api("eth,net,web3,txpool,debug,trace");
+    let (_node, client, caller) = spawn_dev_with(builder, DEV_KEY_0).await;
+    let provider = client.provider();
+    let request = async |method: &str, params: Value| {
+        provider
+            .raw_request::<_, Value>(method.to_owned().into(), params)
+            .await
+            .map_err(|error| error.to_string())
+    };
+
+    // One entity in each of three blocks, so the caller's entity nonce, its
+    // transaction count and its balance differ in every block.
+    let mut last_tx = B256::ZERO;
+    for _ in 0..3 {
+        let receipt = client
+            .execute(vec![create_op(1000, Bytes::new(), vec![])])
+            .await;
+        last_tx = receipt.transaction_hash;
+    }
+    assert_eq!(client.block_number().await, 3);
+    let hash_of = async |number: &str| {
+        request("eth_getBlockByNumber", json!([number, false]))
+            .await
+            .expect("the block")["hash"]
+            .clone()
+    };
+    let past = [json!("0x1"), json!({ "blockHash": hash_of("0x1").await })];
+    let head = [json!("0x3"), json!({ "blockHash": hash_of("0x3").await })];
+
+    // No `from`, so nothing about a sender can fail first.
+    let nonce_call = json!({
+        "to": ARKIV_ADDRESS,
+        "data": Bytes::from(IEntityRegistry::entityNonceCall { owner: caller }.abi_encode()),
+    });
+    let runs = |block: &Value| {
+        [
+            ("eth_call", json!([nonce_call, block])),
+            ("eth_estimateGas", json!([nonce_call, block])),
+            ("eth_createAccessList", json!([nonce_call, block])),
+            (
+                "eth_simulateV1",
+                json!([{ "blockStateCalls": [{ "calls": [nonce_call] }] }, block]),
+            ),
+            (
+                "eth_callMany",
+                json!([[{ "transactions": [nonce_call] }], { "blockNumber": block }]),
+            ),
+            ("debug_traceCall", json!([nonce_call, block, {}])),
+            ("trace_call", json!([nonce_call, ["trace"], block])),
+        ]
+    };
+    let mut wrong = Vec::new();
+    for block in &head {
+        for (method, params) in runs(block) {
+            if let Err(error) = request(method, params).await {
+                wrong.push(format!("{method} at the head {block}: {error}"));
+            }
+        }
+    }
+    for block in past.iter().chain([&json!("earliest")]) {
+        for (method, params) in runs(block) {
+            match request(method, params).await {
+                Err(error) if error.contains("the chain head only") => {}
+                other => wrong.push(format!("{method} at {block}: {other:?}")),
+            }
+        }
+    }
+    // Running a mined transaction again starts from its block's parent, which
+    // is a past block even for the head.
+    for (method, params) in [
+        ("debug_traceTransaction", json!([last_tx, {}])),
+        ("debug_traceBlockByNumber", json!(["0x3", {}])),
+        ("trace_replayTransaction", json!([last_tx, ["trace"]])),
+        ("trace_block", json!(["0x3"])),
+        ("trace_replayBlockTransactions", json!(["0x3", ["trace"]])),
+        (
+            "trace_filter",
+            json!([{ "fromBlock": "0x3", "toBlock": "0x3" }]),
+        ),
+    ] {
+        match request(method, params).await {
+            Err(error) if error.contains("the chain head only") => {}
+            other => wrong.push(format!("{method} of the head block: {other:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    let at_the_head = request("eth_call", json!([nonce_call, "latest"]))
+        .await
+        .expect("a call at the latest block");
+    assert_eq!(hex_quantity(&at_the_head), 3);
+
+    // The block's own value, by number and by hash; block 0's for `earliest`.
+    let read = async |method: &str, block: &Value| {
+        let value = request(method, json!([caller, block]))
+            .await
+            .unwrap_or_else(|error| panic!("{method} at {block}: {error}"));
+        value.as_str().expect("a quantity").to_owned()
+    };
+    for block in &past {
+        assert_eq!(read("eth_getTransactionCount", block).await, "0x1");
+    }
+    for block in &head {
+        assert_eq!(read("eth_getTransactionCount", block).await, "0x3");
+    }
+    let earliest = json!("earliest");
+    assert_eq!(read("eth_getTransactionCount", &earliest).await, "0x0");
+    let mut balances = Vec::new();
+    for block in ["earliest", "0x1", "0x2", "0x3"] {
+        balances.push(read("eth_getBalance", &json!(block)).await);
+    }
+    assert_eq!(balances[0], read("eth_getBalance", &json!("0x0")).await);
+    assert_eq!(balances[1], read("eth_getBalance", &past[1]).await);
+    assert_eq!(balances[3], read("eth_getBalance", &json!("latest")).await);
+    let distinct: BTreeSet<&String> = balances.iter().collect();
+    assert_eq!(distinct.len(), 4, "a balance per block: {balances:?}");
+}
+
 /// The two ways a client can run a write without sending it.
 const SIMULATIONS: [&str; 2] = ["eth_call", "eth_estimateGas"];
 

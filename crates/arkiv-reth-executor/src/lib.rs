@@ -544,6 +544,25 @@ where
     DB: Database,
     I: Inspector<EthEvmContext<DB>, EthInterpreter>,
 {
+    /// Refuses to execute on a past block's state. The branch opens at the
+    /// store's head whatever state reth passed, so a call at a past block would
+    /// run on the latest entities. A past block's state refuses this read; the
+    /// hash itself is not used.
+    ///
+    /// Not for a block being built or validated, which has seals: there reth
+    /// takes a database error for a fault of the node's, and stops on it, where
+    /// a block that does not fit the head is only invalid.
+    fn refuse_past_state(&mut self) -> Result<(), EVMError<DB::Error>> {
+        if self.seals.is_none() {
+            let number = self.inner.block().number.saturating_to::<u64>();
+            self.inner
+                .db_mut()
+                .block_hash(number.saturating_sub(1))
+                .map_err(EVMError::Database)?;
+        }
+        Ok(())
+    }
+
     /// Close the block's Arkiv execution once its transactions are done: open
     /// the branch if no transaction did, run the purge step on it, and hand it
     /// over for sealing with what the step did.
@@ -683,6 +702,8 @@ where
             ));
         }
         let block_number = self.inner.block().number.saturating_to::<u64>();
+        // Before anything else can fail for a reason that would mislead.
+        self.refuse_past_state()?;
         // Read the flags before taking the mutable database borrow. reth sets
         // `disable_nonce_check` for `eth_simulateV1` without `validation` and for
         // engine-tree payload prewarming, both of which execute against state that
@@ -737,12 +758,18 @@ where
 
     /// System-contract calls (EIP-4788 / EIP-2935) are protocol housekeeping, not
     /// user execution; we delegate them to revm so block validity is preserved.
+    ///
+    /// They are refused on a past block's state all the same. reth makes them
+    /// before it replays a block, and its block tracer ends at the first
+    /// transaction that fails, without the error: `trace_block` would answer
+    /// with no traces.
     fn transact_system_call(
         &mut self,
         caller: Address,
         contract: Address,
         data: Bytes,
     ) -> Result<ResultAndState<HaltReason>, EVMError<DB::Error>> {
+        self.refuse_past_state()?;
         self.inner.transact_system_call(caller, contract, data)
     }
 
@@ -2534,6 +2561,97 @@ mod tests {
             seals.root_of(&included).is_some(),
             "the seal is keyed by the block's transactions"
         );
+    }
+
+    /// A state that refuses a block hash, as a past block's does.
+    #[derive(Debug)]
+    struct PastBlockDb;
+
+    #[derive(Debug)]
+    struct HashRefused;
+
+    impl core::fmt::Display for HashRefused {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("refused")
+        }
+    }
+
+    impl core::error::Error for HashRefused {}
+    impl DBErrorMarker for HashRefused {}
+
+    impl reth_ethereum::evm::revm::database_interface::Database for PastBlockDb {
+        type Error = HashRefused;
+
+        fn basic(
+            &mut self,
+            _address: Address,
+        ) -> Result<Option<reth_ethereum::evm::revm::state::AccountInfo>, HashRefused> {
+            Ok(None)
+        }
+
+        fn code_by_hash(
+            &mut self,
+            _code_hash: B256,
+        ) -> Result<reth_ethereum::evm::revm::state::Bytecode, HashRefused> {
+            Ok(Default::default())
+        }
+
+        fn storage(&mut self, _address: Address, _index: U256) -> Result<U256, HashRefused> {
+            Ok(U256::ZERO)
+        }
+
+        fn block_hash(&mut self, _number: u64) -> Result<B256, HashRefused> {
+            Err(HashRefused)
+        }
+    }
+
+    /// A call on a past block's state is refused before it runs. A block being
+    /// built or validated is not: reth stops the node on a database error
+    /// there, so a competing block must be left to fail as invalid.
+    #[test]
+    fn a_past_blocks_state_refuses_calls_and_not_blocks() {
+        let store = host_store(FREE);
+        let evm = |factory: &ArkivEvmFactory| {
+            factory.create_evm(
+                PastBlockDb,
+                EvmEnv {
+                    cfg_env: CfgEnv::default(),
+                    block_env: BlockEnv {
+                        number: U256::from(1),
+                        basefee: 0,
+                        ..Default::default()
+                    },
+                },
+            )
+        };
+        let transfer = TxEnv {
+            caller: Address::repeat_byte(0xbb),
+            kind: TxKind::Call(Address::repeat_byte(0xde)),
+            gas_limit: ARKIV_TX_GAS,
+            ..Default::default()
+        };
+        let system = (Address::repeat_byte(0xfe), Address::repeat_byte(0x02));
+
+        let calls = ArkivEvmFactory::new(store, OpCost::Placeholder);
+        assert!(matches!(
+            evm(&calls).transact(transfer.clone()),
+            Err(EVMError::Database(HashRefused))
+        ));
+        assert!(matches!(
+            evm(&calls).transact_system_call(system.0, system.1, Bytes::new()),
+            Err(EVMError::Database(HashRefused))
+        ));
+
+        let blocks =
+            EthEvmConfig::new_with_evm_factory(reth_ethereum::chainspec::MAINNET.clone(), calls)
+                .with_seals(Arc::new(BlockSeals::default()));
+        let blocks = blocks.executor_factory.evm_factory();
+        evm(blocks)
+            .transact(transfer)
+            .expect("a block's transaction runs");
+        evm(blocks)
+            .transact_system_call(system.0, system.1, Bytes::new())
+            .expect("a block's system call runs");
     }
 
     /// An RPC call, payload prewarming or an aborted build drops its EVM

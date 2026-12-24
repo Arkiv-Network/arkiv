@@ -57,6 +57,9 @@ pub struct ArkivStateProvider {
     accounts: GolemAccounts<HostStore>,
     /// The point in the chain it answers for.
     view: View,
+    /// Whether transactions may run on this state. See
+    /// [`refuse_execution`](Self::refuse_execution).
+    executable: bool,
     /// The block number of the `blocks` segment's first row, shared with the
     /// provider that built this so the lookup is resolved once per process.
     blocks_base: Arc<OnceLock<BlockNumber>>,
@@ -89,8 +92,23 @@ impl ArkivStateProvider {
             store,
             accounts,
             view: View::Block(block),
+            executable: true,
             blocks_base,
         }
+    }
+
+    /// The same state, but no transaction may run on it: a block before the
+    /// head, whose accounts read as they were, while a transaction would run
+    /// on the latest entities.
+    ///
+    /// reth asks for a block's state the same way for a balance and for a
+    /// call, so the two cannot be told apart when the state is built. They
+    /// differ in what they read: only execution asks a state for a block
+    /// hash, and Arkiv's does before each transaction of a call or a trace.
+    /// That read is refused.
+    pub const fn refuse_execution(mut self) -> Self {
+        self.executable = false;
+        self
     }
 
     /// The latest state, which is where `accounts` read now.
@@ -106,6 +124,7 @@ impl ArkivStateProvider {
             store,
             accounts,
             view: View::Latest,
+            executable: true,
             blocks_base,
         }
     }
@@ -141,6 +160,11 @@ impl ArkivStateProvider {
         }
     }
 }
+
+/// Why a call at a past block is refused: GolemDB opens a branch at its head
+/// only, and a transaction runs on a branch.
+const EXECUTION_HEAD_ONLY: &str =
+    "transactions, calls and traces run on the state of the chain head only";
 
 /// An account read that failed is a provider error, not an empty account.
 ///
@@ -206,7 +230,15 @@ impl BlockHashReader for ArkivStateProvider {
     /// its last, or one older than the store keeps. There is no longer a
     /// fallback to reth: this node does not write reth's database, so the
     /// only thing behind it is the genesis allocation.
+    ///
+    /// Refused on a state no transaction may run on: see
+    /// [`refuse_execution`](ArkivStateProvider::refuse_execution).
     fn block_hash(&self, number: BlockNumber) -> ProviderResult<Option<B256>> {
+        if !self.executable {
+            return Err(ProviderError::other(std::io::Error::other(
+                EXECUTION_HEAD_ONLY,
+            )));
+        }
         let Some(base) = self.blocks_base()? else {
             return Ok(None);
         };
@@ -474,6 +506,20 @@ mod tests {
 
         commit_block(&store, 9);
         assert_eq!(balance(&block).unwrap(), U256::from(5));
+    }
+
+    /// What execution reads first is refused, and what a balance reads is not.
+    #[test]
+    fn a_state_that_refuses_execution_still_reads_its_accounts() {
+        let dir = TempDir::new().unwrap();
+        let (store, commit) = store_with_alice(&dir, 1, 5);
+        assert!(genesis_state(&store, commit).block_hash(0).is_ok());
+
+        commit_block(&store, 9);
+        let past = genesis_state(&store, commit).refuse_execution();
+        assert_eq!(balance(&past).unwrap(), U256::from(5));
+        let refused = past.block_hash(0).unwrap_err().to_string();
+        assert!(refused.contains(EXECUTION_HEAD_ONLY), "{refused}");
     }
 
     #[test]
