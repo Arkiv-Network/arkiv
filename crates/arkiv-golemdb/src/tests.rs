@@ -424,14 +424,15 @@ fn no_branch_over_an_older_commit_nor_a_read_outside_history() {
 }
 
 /// History pruned under a window stays gone when the store reopens as an
-/// archive: a read before it is `Pruned` and its commits' tags are unbound,
-/// while the commits the window kept still read and resolve.
+/// archive: a read before it is `Pruned`, while the commits the window kept
+/// still read. Every commit keeps its tag and root, pruned or not.
 #[test]
 fn pruned_history_stays_gone_reopened_as_an_archive() {
     let dir = TempDir::new().unwrap();
     let store = open_with_window(&dir, 1);
     let commit = |n: u8| store.commit_tagged(stage(&store, n), [n; 32]).unwrap();
     let first = commit(1);
+    let first_root = store.commit_hash(first).unwrap();
     // GolemDB sweeps a due commit at the latest 50 commits on.
     for n in 2..60 {
         commit(n);
@@ -444,8 +445,9 @@ fn pruned_history_stays_gone_reopened_as_an_archive() {
         read(&store, ReadTarget::Commit(first), 1).map(|_| ()),
         Err(StoreError::Pruned)
     );
-    assert_eq!(store.commit_by_tag([1; 32]), Ok(None));
-    assert_eq!(store.tag_of(first), Err(StoreError::Pruned));
+    assert_eq!(store.commit_by_tag([1; 32]), Ok(Some(first)));
+    assert_eq!(store.tag_of(first), Ok(Some([1; 32])));
+    assert_eq!(store.commit_hash(first), Ok(first_root));
 
     assert!(read(&store, ReadTarget::Commit(kept), 60).is_ok());
     assert_eq!(store.commit_by_tag([60; 32]), Ok(Some(kept)));
@@ -675,8 +677,8 @@ fn a_reused_segment_key_names_the_newest_row() {
     );
 }
 
-/// Outside the history window, a row is `Pruned` by ordinal and absent by
-/// key, and so are a commit's rows and its tag.
+/// Outside the history window, a row is `Pruned` by ordinal and absent by key;
+/// a commit's rows are `Pruned`, but its tag still resolves.
 #[test]
 fn rows_outside_the_history_window_are_pruned() {
     let dir = TempDir::new().unwrap();
@@ -705,7 +707,7 @@ fn rows_outside_the_history_window_are_pruned() {
         store.segment_rows_of(SEGMENT, pruned),
         Err(StoreError::Pruned)
     );
-    assert_eq!(store.commit_by_tag([1; 32]), Ok(None));
+    assert_eq!(store.commit_by_tag([1; 32]), Ok(Some(pruned)));
     assert_eq!(store.segment_rows_of(SEGMENT, kept), Ok(vec![row(2)]));
     assert_eq!(store.commit_by_tag([2; 32]), Ok(Some(kept)));
 }

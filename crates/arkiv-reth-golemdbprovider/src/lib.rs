@@ -1068,13 +1068,12 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
     /// The commit a block hash names, through the commit's host tag.
     ///
     /// A hash the store does not know is `StateForHashNotFound` rather than an
-    /// empty state: it means the block is outside the retention window or was
-    /// never adopted, and answering "every account is absent" would be a
-    /// confident lie about a block we simply cannot see.
+    /// empty state: it means the block was never adopted, and answering "every
+    /// account is absent" would be a confident lie about a block we simply
+    /// cannot see.
     ///
-    /// GolemDB drops a block's tag with its state, so the commit found is one
-    /// it still keeps. If it stops keeping it before a read, the read is
-    /// refused the same way: see [`ArkivStateProvider::at_block`].
+    /// The commit found may be pruned; a read there is refused the same way: see
+    /// [`ArkivStateProvider::at_block`].
     fn commit_of(&self, hash: BlockHash) -> ProviderResult<CommitId> {
         self.store
             .commit_by_tag(hash.0)
@@ -1103,8 +1102,8 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
     /// store's head is then genuinely stale. Serving it would answer an
     /// `eth_call` with state from an arbitrary distance back, which is the
     /// one failure worth being loud about: a wrong balance reads exactly like
-    /// a right one. A block *behind* the store's head is refused for the same
-    /// reason: its tag is gone, so its state is older than the store keeps.
+    /// a right one. A block *behind* the store's head is refused too: it has no
+    /// commit, and the head holds a later block's state.
     fn unadopted(&self, hash: BlockHash) -> ProviderResult<CommitId> {
         if self.inner.chain_info()?.best_hash == hash {
             return self.tip_commit();

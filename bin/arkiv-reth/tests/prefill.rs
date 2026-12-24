@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_arkiv-reth");
 const READY: Duration = Duration::from_secs(90);
+const RETENTION_WINDOW: u64 = 10;
 const ALICE: &str = "0x1111111111111111111111111111111111111111";
 const BOB: &str = "0x2222222222222222222222222222222222222222";
 
@@ -604,6 +605,64 @@ async fn a_node_refuses_a_store_that_does_not_fit_its_genesis_file() {
     let client = connect_reader(&node.http_url());
     node.wait_ready(&client, READY).await;
     assert_eq!(block_hash(&client, 0).await, expected().1);
+}
+
+/// Lower the genesis file's `min_retention` to [`RETENTION_WINDOW`].
+fn lower_min_retention(chain: &Path) {
+    edit_json(chain, |genesis| {
+        genesis["config"]["arkiv"]["golemdb"]["min_retention"] = json!(RETENTION_WINDOW);
+    });
+}
+
+/// Run a pruning node until block 0 is pruned, then restart it.
+async fn restart_after_block_zero_is_pruned(chain: &Path, store: &Path) {
+    let mut node = NodeBuilder::new(BIN)
+        .chain(chain)
+        .golemdb_path(store)
+        .env("ARKIV_STORE_HISTORY", RETENTION_WINDOW.to_string())
+        .spawn();
+    let client = connect_reader(&node.http_url());
+    node.wait_ready(&client, READY).await;
+    client.wait_for_block(2 * RETENTION_WINDOW, READY).await;
+    let pruned = client
+        .provider()
+        .get_balance(Address::ZERO)
+        .number(0)
+        .await
+        .expect_err("block 0's state is pruned");
+    assert!(pruned.to_string().contains("no state found"), "{pruned}");
+
+    node.terminate();
+    node.restart();
+    node.wait_ready(&client, READY).await;
+    let resumed = client.block_number().await;
+    assert!(resumed > RETENTION_WINDOW, "resumed at block {resumed}");
+    client.wait_for_block(resumed + 5, READY).await;
+}
+
+/// A node restarts once block 0 is pruned, and its store still refuses another
+/// chain, even one with the same block 0 state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_restarts_after_pruning_block_zero() {
+    let work = fixture_copy();
+    let chain = work.path().join("genesis.json");
+    let store = work.path().join("golemdb");
+    lower_min_retention(&chain);
+    restart_after_block_zero_is_pruned(&chain, &store).await;
+
+    let other = work.path().join("other.json");
+    std::fs::copy(&chain, &other).unwrap();
+    edit_json(&other, |genesis| genesis["timestamp"] = json!("0x1"));
+    let log = refusal(&other, &store).await;
+    assert!(log.contains("the Arkiv store holds another chain"), "{log}");
+}
+
+/// The same on a prefilled store, where block 0 follows the prefill's commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_restarts_on_a_prefilled_store_after_pruning_block_zero() {
+    let work = prefilled_with(&[], |dir| lower_min_retention(&dir.join("genesis.json")));
+    let dir = work.path();
+    restart_after_block_zero_is_pruned(&dir.join("genesis.json"), &dir.join("golemdb")).await;
 }
 
 /// A prefill stopped by a bad archive resumes, once the archive is fixed,

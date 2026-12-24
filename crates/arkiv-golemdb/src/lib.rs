@@ -7,9 +7,9 @@
 //! in the history window, but queries and counts run at the head only.
 //! Segments, the append-only rows of blocks, transactions and receipts, are
 //! GolemDB immutable data; so are commit tags, in a segment of the adapter's
-//! own, `commit_tags`. Their rows last as long as their commit's history: a
-//! store that prunes drops them with it. A row's ordinal by its key, and a
-//! commit's range of ordinals, are not implemented yet.
+//! own, `commit_tags`. Host rows are pruned with their commit's history; tags
+//! never are. A row's ordinal by its key, and a commit's range of ordinals, are
+//! not implemented yet.
 //!
 //! A commit is durable once it returns; a branch not yet committed is lost
 //! when the store closes or the process dies. Dropping the last clone closes
@@ -34,7 +34,7 @@ use arkiv_interfaces::store::{
     StoreError, StoreExt, WriteOp, WriteOutcome,
 };
 use golemdb_api as golemdb;
-use golemdb_api::{Api, ApiError};
+use golemdb_api::{Api, ApiError, SegmentRetention};
 use golemdb_storage_mdbx::MdbxStore;
 
 pub use golemdb_api::{
@@ -129,9 +129,8 @@ impl core::fmt::Debug for GolemDbStore {
 impl GolemDbStore {
     /// Open `directory`, creating it with `config` if it is new. Only one
     /// process may open a directory. `pruning` is how many past commits to
-    /// keep, `None` all; it may change between opens. It covers segment rows
-    /// and commit tags as well as state: GolemDB keeps them as long as their
-    /// commit's history.
+    /// keep, `None` all; it may change between opens. It covers segment rows as
+    /// well as state, but not commit tags.
     ///
     /// A read that finds every MDBX reader slot held waits for one.
     pub fn open(
@@ -153,6 +152,8 @@ impl GolemDbStore {
             .open_config()?
             .with_immutable_data_directory(directory.join(SEGMENT_FILES));
         if let Some(pruning) = pruning {
+            // Never prune tags: a restarting node finds its genesis commit by tag.
+            let pruning = pruning.with_segment_retention(tags::SEGMENT, SegmentRetention::All);
             open = open.with_pruning(pruning);
         }
         let store = ReaderSlots::new(MdbxStore::open(directory)?, reader_slots);
@@ -571,9 +572,7 @@ impl Store for GolemDbStore {
     }
 }
 
-/// Tags and roots stay as long as their commit's history, which is the
-/// retention window: a record reads at any commit in it, though queries and
-/// counts run at the head alone. GolemDB keeps no changesets.
+/// Tags and roots are kept for every commit. GolemDB keeps no changesets.
 impl StoreExt for GolemDbStore {
     fn commit_tagged(&self, root: BranchId, tag: [u8; 32]) -> Result<CommitId, StoreError> {
         self.commit_with_tag(root, Some(tag))
