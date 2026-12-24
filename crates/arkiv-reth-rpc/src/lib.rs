@@ -42,7 +42,8 @@ use crate::store_reads::ReadError;
 /// Why a past block cannot be read: the store no longer holds its state.
 const NOT_RETAINED: &str = "state for this block is not retained";
 
-/// Why the tip cannot be read: its state will not reach the store.
+/// Why a block cannot be read: its state never reached the store and is not on
+/// its way.
 const NOT_COMMITTED: &str = "state for this block is not committed";
 
 /// Why a past block the store keeps cannot be queried: GolemDB reads an entity
@@ -258,12 +259,11 @@ where
         .block_hash(number)
         .map_err(|e| internal_error(format!("block_hash({number}): {e:?}")))?
         .ok_or_else(|| block_unavailable(number, tip, "no header for this block"))?;
-    // GolemDB drops a block's tag with its state. A store that keeps tags
-    // longer says so when the read runs: see `read_at`.
+    // The commit may be pruned; `read_at` then refuses the read.
     let commit = store
         .commit_by_tag(hash.0)
         .map_err(|e| internal_error(format!("resolve commit for block {number}: {e:?}")))?
-        .ok_or_else(|| block_unavailable(number, tip, NOT_RETAINED))?;
+        .ok_or_else(|| block_unavailable(number, tip, NOT_COMMITTED))?;
     Ok(Resolved {
         number,
         tip,
@@ -978,6 +978,18 @@ mod tests {
             let error = node.read_during(read, BeforeAdoption::finish_without_commit);
             assert_eq!(error, Some(rpc_error_codes::BLOCK_UNAVAILABLE), "{name}");
         }
+    }
+
+    /// A past block the store never committed is refused as that, not as pruned.
+    #[test]
+    fn a_past_block_that_was_never_committed_is_refused() {
+        let (chain, store, seals) = (Chain::default(), memory_golemdb(), BlockSeals::default());
+        let Err(error) = resolve_at(&chain, &store, &seals, Some(1)) else {
+            panic!("the store has no commit for block 1");
+        };
+        assert_eq!(error.code(), rpc_error_codes::BLOCK_UNAVAILABLE);
+        assert!(error.message().contains(NOT_COMMITTED), "{error:?}");
+        assert_eq!(named_blocks(&error), (1, 2));
     }
 
     /// A head lookup that fails while a read waits is reported as that

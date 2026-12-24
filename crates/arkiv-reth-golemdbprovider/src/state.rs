@@ -76,9 +76,8 @@ impl ArkivStateProvider {
     /// The state of `block`, answering accounts from `accounts`, which read at
     /// the commit whose tag is `block`.
     ///
-    /// GolemDB reads a past commit only while its history holds it. When the
-    /// blocks committed before a read push the commit out, the read is refused
-    /// as `StateForHashNotFound`: what asking for the block would now answer.
+    /// GolemDB reads a past commit only while its history holds it. After that,
+    /// an account read is refused as `StateForHashNotFound`.
     pub const fn at_block(
         store: HostStore,
         accounts: GolemAccounts<HostStore>,
@@ -126,10 +125,10 @@ impl ArkivStateProvider {
         self.accounts
             .commit_hash()
             .map(B256::from)
-            .map_err(|error| self.read_failure(error))
+            .map_err(read_error)
     }
 
-    /// A failed read, as reth hears of it: a block whose commit GolemDB no
+    /// A failed read, as reth hears of it: a block whose state GolemDB no
     /// longer keeps is a block whose state is not found, as
     /// [`at_block`](Self::at_block) describes.
     fn read_failure(&self, error: AccountReadError) -> ProviderError {
@@ -487,21 +486,21 @@ mod tests {
         assert_eq!(balance(&latest).unwrap(), U256::from(9));
     }
 
-    /// Refused as the block's state not being found, which is what asking for
-    /// the block now answers, rather than as a store fault.
+    /// Refused as the block's state not being found, rather than as a store
+    /// fault. The commit's root stays readable.
     #[test]
     fn one_blocks_state_is_refused_when_its_commit_leaves_the_window() {
         let dir = TempDir::new().unwrap();
         let (store, commit) = store_with_alice(&dir, 0, 5);
         let block = genesis_state(&store, commit);
         assert_eq!(balance(&block).unwrap(), U256::from(5));
-        assert!(block.state_root(HashedPostState::default()).is_ok());
+        let root = block.state_root(HashedPostState::default()).unwrap();
 
         commit_block(&store, 9);
-        let not_found = |error| matches!(error, ProviderError::StateForHashNotFound(GENESIS));
-        assert!(not_found(balance(&block).unwrap_err()));
-        assert!(not_found(
-            block.state_root(HashedPostState::default()).unwrap_err()
+        assert!(matches!(
+            balance(&block).unwrap_err(),
+            ProviderError::StateForHashNotFound(GENESIS)
         ));
+        assert_eq!(block.state_root(HashedPostState::default()).unwrap(), root);
     }
 }

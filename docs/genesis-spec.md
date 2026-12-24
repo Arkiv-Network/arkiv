@@ -96,8 +96,9 @@ the chain keeps; both shipped files set 256. A node keeps every block unless
 `ARKIV_STORE_HISTORY` names a window, and it refuses a window below this
 minimum. The window covers blocks, transactions and receipts as well as state:
 GolemDB keeps them as long as their commit's history, so a node serves no block
-older than its window. GolemDB commits the value at genesis, so changing it
-changes the genesis hash.
+older than its window. Commit tags are never pruned: each holds its commit's
+block hash and state root. GolemDB commits `min_retention` at genesis, so
+changing it changes the genesis hash.
 
 ## 3. Target file format (partly planned)
 

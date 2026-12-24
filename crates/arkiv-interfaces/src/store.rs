@@ -1124,9 +1124,9 @@ pub trait StoreExt: Store {
     ///
     /// reth addresses state by block hash everywhere (`state_by_block_hash`,
     /// forkchoice, the engine tree's keying), which a `u64` [`CommitId`]
-    /// cannot express. The store attaches no meaning to the tag; it only has
-    /// to keep it consistent with retention trimming, which is why this lives
-    /// store-side rather than in a host map that could disagree after a crash.
+    /// cannot express. The store attaches no meaning to the tag. It lives
+    /// store-side so that it commits atomically with the block; a host map
+    /// could disagree after a crash.
     ///
     /// A tag already in use moves to this commit, as a reused segment key
     /// does.
@@ -1134,19 +1134,17 @@ pub trait StoreExt: Store {
 
     /// **\[ext R1\]** Resolve a tag back to its commit.
     ///
-    /// A store may keep tags longer than state, as it keeps a commit's segment
-    /// rows. A read at a commit whose state is gone is [`StoreError::Pruned`],
-    /// so a host learns that a block is no longer kept from the read itself.
+    /// Tags are never pruned: a restarting node finds its genesis commit by tag.
+    /// A read at a commit whose state is gone is [`StoreError::Pruned`], so a
+    /// host learns that a block is no longer kept from the read itself.
     fn commit_by_tag(&self, tag: [u8; 32]) -> Result<Option<CommitId>, StoreError>;
 
-    /// **\[ext R1\]** The tag a commit was committed under, if it had one. Like
-    /// [`commit_by_tag`](Self::commit_by_tag), it may answer for a commit whose
-    /// state is gone.
+    /// **\[ext R1\]** The tag a commit was committed under, if it had one.
+    /// Never pruned.
     ///
     /// The inverse of [`commit_by_tag`](Self::commit_by_tag). reth asks the
     /// other way round too — `block_hash(number)` is a `BlockHashReader`
-    /// method every provider must answer — and a host-side map would be one
-    /// more thing to keep consistent with retention trimming.
+    /// method every provider must answer.
     fn tag_of(&self, commit: CommitId) -> Result<Option<[u8; 32]>, StoreError>;
 
     /// **\[ext R2\]** What one commit changed, as `(key, before, after)`.
@@ -1171,6 +1169,7 @@ pub trait StoreExt: Store {
     ) -> Result<Metered<Vec<WriteOutcome>>, StoreError>;
 
     /// **\[ext R4\]** A committed digest, after the branch handle is gone.
+    /// Never pruned, like tags.
     ///
     /// [`Store::branch_digest`] takes a branch, and `commit` consumes it — so
     /// there is otherwise no way to ask what commit `c` hashed to. Needed to
