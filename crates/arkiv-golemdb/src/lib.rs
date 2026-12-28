@@ -7,9 +7,9 @@
 //! in the history window, but queries and counts run at the head only.
 //! Segments, the append-only rows of blocks, transactions and receipts, are
 //! GolemDB immutable data; so are commit tags, in a segment of the adapter's
-//! own, `commit_tags`. Host rows are pruned with their commit's history; tags
-//! never are. A row's ordinal by its key, and a commit's range of ordinals, are
-//! not implemented yet.
+//! own, `commit_tags`. Host rows are pruned as [`PruningConfig`] sets for their
+//! segment; tags never are. A row's ordinal by its key, and a commit's range of
+//! ordinals, are not implemented yet.
 //!
 //! A commit is durable once it returns; a branch not yet committed is lost
 //! when the store closes or the process dies. Dropping the last clone closes
@@ -34,12 +34,12 @@ use arkiv_interfaces::store::{
     StoreError, StoreExt, WriteOp, WriteOutcome,
 };
 use golemdb_api as golemdb;
-use golemdb_api::{Api, ApiError, SegmentRetention};
+use golemdb_api::{Api, ApiError};
 use golemdb_storage_mdbx::MdbxStore;
 
 pub use golemdb_api::{
     CellLimits, Genesis, HashAlgorithm, HostMeteringSchema, OpenError, PricingConfig,
-    PruningConfig, RecordLimits,
+    PruningConfig, RecordLimits, SegmentRetention,
 };
 
 use convert::{
@@ -128,9 +128,9 @@ impl core::fmt::Debug for GolemDbStore {
 
 impl GolemDbStore {
     /// Open `directory`, creating it with `config` if it is new. Only one
-    /// process may open a directory. `pruning` is how many past commits to
-    /// keep, `None` all; it may change between opens. It covers segment rows as
-    /// well as state, but not commit tags.
+    /// process may open a directory. `pruning` is how many past commits' state
+    /// and segment rows to keep, `None` all; it may change between opens. Commit
+    /// tags are always kept.
     ///
     /// A read that finds every MDBX reader slot held waits for one.
     pub fn open(

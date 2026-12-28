@@ -91,14 +91,13 @@ Unconfigured stores fail pricing inspection; test fixtures must supply values.
 
 ### History retention
 
-`config.arkiv.golemdb.min_retention` is the fewest past blocks every node of
-the chain keeps; both shipped files set 256. A node keeps every block unless
-`ARKIV_STORE_HISTORY` names a window, and it refuses a window below this
-minimum. The window covers blocks, transactions and receipts as well as state:
-GolemDB keeps them as long as their commit's history, so a node serves no block
-older than its window. Commit tags are never pruned: each holds its commit's
-block hash and state root. GolemDB commits `min_retention` at genesis, so
-changing it changes the genesis hash.
+`config.arkiv.golemdb.min_retention` is the fewest past blocks whose state every
+node of the chain keeps; both shipped files set 256. `ARKIV_STORE_HISTORY` sets
+how many a node keeps: `min-retention` (the default), a number at least that
+large, or `archive` for every block's state. Blocks, transactions and receipts
+are kept in full. Commit tags are never pruned: each holds its commit's block
+hash and state root. GolemDB commits `min_retention` at genesis, so changing it
+changes the genesis hash.
 
 ## 3. Target file format (partly planned)
 

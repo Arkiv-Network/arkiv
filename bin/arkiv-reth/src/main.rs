@@ -32,11 +32,12 @@ static ALLOC: reth_cli_util::allocator::Allocator = reth_cli_util::allocator::ne
 #[cfg(unix)]
 use reth_cli_util::allocator::tikv_jemalloc_sys as _;
 
+use arkiv_golemdb::SegmentRetention;
 use arkiv_interfaces::gas::OpCost;
 use arkiv_reth_chainspec::ArkivChainSpec;
 use arkiv_reth_executor::ArkivEvmFactory;
 use arkiv_reth_golemdbprovider::{ArkivProvider, ArkivProviderBuilder};
-use arkiv_reth_statemanager::{BlockSeals, HostStore};
+use arkiv_reth_statemanager::{BlockSeals, HostStore, segments};
 use clap::Parser;
 use clap::builder::RangedU64ValueParser;
 use node::ArkivNode;
@@ -94,16 +95,18 @@ fn expand_home(path: PathBuf) -> eyre::Result<PathBuf> {
 /// new.
 fn open_golemdb(directory: &Path, spec: &ArkivChainSpec) -> eyre::Result<HostStore> {
     let at = directory.display();
+    let config = golemdb_config(spec)?;
+    let min_retention = config.genesis.min_retention;
     let history = match std::env::var(ARKIV_STORE_HISTORY) {
-        Err(std::env::VarError::NotPresent) => History::Archive,
+        Err(std::env::VarError::NotPresent) => History::default(),
         history => history
             .map_err(|e| eyre::eyre!("{ARKIV_STORE_HISTORY}: {e}"))?
             .parse()?,
     };
-    let config = golemdb_config(spec)?;
-    history.check(config.genesis.min_retention)?;
-    let store = arkiv_golemdb::GolemDbStore::open(directory, &config, history.pruning_config())
-        .map_err(|e| match e {
+    history.check(min_retention)?;
+    let pruning = history.pruning_config(min_retention);
+    let store =
+        arkiv_golemdb::GolemDbStore::open(directory, &config, pruning).map_err(|e| match e {
             arkiv_golemdb::OpenError::GenesisMismatch => eyre::eyre!(
                 "open GolemDB at {at}: it was created with other GolemDB settings. Delete it if \
                  the node never ran on it; otherwise use a new directory"
@@ -115,6 +118,7 @@ fn open_golemdb(directory: &Path, spec: &ArkivChainSpec) -> eyre::Result<HostSto
         directory = %at,
         hash_function = ?config.genesis.hash_function,
         ?history,
+        min_retention,
         "Arkiv state on GolemDB"
     );
     Ok(Arc::new(store))
@@ -165,7 +169,7 @@ fn golemdb_config(spec: &ArkivChainSpec) -> eyre::Result<arkiv_golemdb::GolemDbC
     Ok(arkiv_golemdb::GolemDbConfig {
         genesis: genesis.clone(),
         host_schemas: vec![arkiv_reth_chainspec::host_metering_schema()],
-        segments: arkiv_reth_statemanager::segments::ALL
+        segments: segments::ALL
             .iter()
             .map(|&(name, columns)| arkiv_golemdb::SegmentSpec {
                 name: name.to_owned(),
@@ -175,14 +179,16 @@ fn golemdb_config(spec: &ArkivChainSpec) -> eyre::Result<arkiv_golemdb::GolemDbC
     })
 }
 
-/// How much history GolemDB keeps, as `ARKIV_STORE_HISTORY` names it. It
-/// covers blocks, transactions and receipts as well as state: GolemDB keeps
-/// them as long as their commit's history, and a node serves no block older.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How much state history GolemDB keeps, as `ARKIV_STORE_HISTORY` names it.
+/// Blocks, transactions and receipts are kept in full.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum History {
-    /// That many past blocks besides the head.
+    /// The state of as many past blocks as the genesis file's `min_retention`.
+    #[default]
+    MinRetention,
+    /// The state of that many past blocks besides the head.
     Blocks(u64),
-    /// Every block; the default.
+    /// The state of every block.
     Archive,
 }
 
@@ -191,10 +197,12 @@ impl std::str::FromStr for History {
 
     fn from_str(history: &str) -> eyre::Result<Self> {
         Ok(match history {
+            "min-retention" => Self::MinRetention,
             "archive" => Self::Archive,
             n => Self::Blocks(n.parse().map_err(|_| {
                 eyre::eyre!(
-                    "{ARKIV_STORE_HISTORY}={history}: use 'archive' or an integer number of blocks"
+                    "{ARKIV_STORE_HISTORY}={history}: use 'min-retention', 'archive' or an \
+                     integer number of blocks"
                 )
             })?),
         })
@@ -203,11 +211,17 @@ impl std::str::FromStr for History {
 
 impl History {
     /// GolemDB's pruning for this history; `None` keeps every commit.
-    fn pruning_config(self) -> Option<arkiv_golemdb::PruningConfig> {
-        match self {
-            Self::Blocks(window) => Some(arkiv_golemdb::PruningConfig::new(window)),
-            Self::Archive => None,
-        }
+    fn pruning_config(self, min_retention: u64) -> Option<arkiv_golemdb::PruningConfig> {
+        let window = match self {
+            Self::MinRetention => min_retention,
+            Self::Blocks(window) => window,
+            Self::Archive => return None,
+        };
+        let state = arkiv_golemdb::PruningConfig::new(window);
+        // Joining nodes sync every block from their peers, so keep them all.
+        Some(segments::ALL.iter().fold(state, |pruning, &(name, _)| {
+            pruning.with_segment_retention(name, SegmentRetention::All)
+        }))
     }
 
     /// Refuse fewer blocks than the chain's genesis requires every node to
@@ -218,9 +232,9 @@ impl History {
                 window >= min_retention,
                 "{ARKIV_STORE_HISTORY}={window}: this chain keeps at least {min_retention} \
                  blocks (config.arkiv.golemdb.min_retention in its genesis file); use that many \
-                 or more, or 'archive'"
+                 or more, 'min-retention' or 'archive'"
             ),
-            Self::Archive => {}
+            Self::MinRetention | Self::Archive => {}
         }
         Ok(())
     }
@@ -514,33 +528,41 @@ mod tests {
         golemdb
     }
 
-    /// `archive` keeps every commit, and a number that many blocks besides
-    /// the head; anything else is refused.
+    /// `archive` keeps every commit; `min-retention`, the default, and a number
+    /// keep the state of that many blocks besides the head, with every block;
+    /// anything else is refused.
     #[test]
     fn history_names_the_pruning_window() {
         let window = |history: &str| {
             let history: History = history.parse().unwrap();
-            history.pruning_config().map(|p| p.window())
+            history.pruning_config(256).map(|p| p.window())
         };
         assert_eq!(window("archive"), None);
+        assert_eq!(window("min-retention"), Some(256));
         assert_eq!(window("0"), Some(0));
-        assert_eq!(window("100"), Some(100));
+        assert_eq!(window("1000"), Some(1000));
+        assert_eq!(History::default(), History::MinRetention);
+        let pruning = History::default().pruning_config(256).unwrap();
+        for (name, _) in segments::ALL {
+            assert_eq!(pruning.segment_retention(name), SegmentRetention::All);
+        }
         for wrong in ["-1", "", "abc", "head-only"] {
             let error = wrong.parse::<History>().unwrap_err().to_string();
             assert!(
-                error.contains("use 'archive' or an integer number of blocks"),
+                error.contains("use 'min-retention', 'archive' or an integer number of blocks"),
                 "{wrong}: {error}"
             );
         }
     }
 
     /// A window below the genesis minimum is refused, naming the setting;
-    /// the minimum itself, and archive, are not.
+    /// the minimum itself, by number or name, and archive are not.
     #[test]
     fn history_keeps_the_chains_minimum() {
         let error = History::Blocks(255).check(256).unwrap_err().to_string();
         assert!(error.contains("ARKIV_STORE_HISTORY=255"), "{error}");
         assert!(History::Blocks(256).check(256).is_ok());
+        assert!(History::MinRetention.check(256).is_ok());
         assert!(History::Archive.check(256).is_ok());
     }
 

@@ -614,12 +614,13 @@ fn lower_min_retention(chain: &Path) {
     });
 }
 
-/// Run a pruning node until block 0 is pruned, then restart it.
+/// Run a node, which prunes by default, until block 0's state is pruned, then
+/// restart it. It keeps its blocks, and runs on once the restart block leaves
+/// the window too: reth needs its safe and finalized blocks for that.
 async fn restart_after_block_zero_is_pruned(chain: &Path, store: &Path) {
     let mut node = NodeBuilder::new(BIN)
         .chain(chain)
         .golemdb_path(store)
-        .env("ARKIV_STORE_HISTORY", RETENTION_WINDOW.to_string())
         .spawn();
     let client = connect_reader(&node.http_url());
     node.wait_ready(&client, READY).await;
@@ -631,13 +632,27 @@ async fn restart_after_block_zero_is_pruned(chain: &Path, store: &Path) {
         .await
         .expect_err("block 0's state is pruned");
     assert!(pruned.to_string().contains("no state found"), "{pruned}");
+    let pruned = client
+        .provider()
+        .raw_request::<_, Value>("arkiv_getEntity".into(), (B256::repeat_byte(0xa1), 0u64))
+        .await
+        .expect_err("block 0's entities are pruned")
+        .to_string();
+    assert!(
+        pruned.contains("-32006") && pruned.contains("not retained"),
+        "{pruned}"
+    );
 
     node.terminate();
     node.restart();
     node.wait_ready(&client, READY).await;
+    let block = client.provider().get_block_by_number(1.into()).await;
+    assert!(block.unwrap().is_some(), "block 1 is kept");
     let resumed = client.block_number().await;
     assert!(resumed > RETENTION_WINDOW, "resumed at block {resumed}");
-    client.wait_for_block(resumed + 5, READY).await;
+    client
+        .wait_for_block(resumed + 2 * RETENTION_WINDOW, READY)
+        .await;
 }
 
 /// A node restarts once block 0 is pruned, and its store still refuses another
