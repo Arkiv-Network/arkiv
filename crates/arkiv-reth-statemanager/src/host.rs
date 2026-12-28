@@ -337,11 +337,9 @@ where
 /// block's transactions in order and each must see the last one's writes, so
 /// they share one branch and the frames inside it separate them.
 ///
-/// The base is always head, whatever block `parent` names. A simulation
-/// against an older block — `eth_call` with a block number — runs against head
-/// too: writes only ever extend the tip, and a branch over an older commit
-/// could never be adopted. Reading the past is a commit-targeted read, which
-/// takes no branch at all.
+/// The branch always starts at head, whatever block `parent` names. The RPC
+/// state provider rejects simulations against older commits before execution.
+/// Historical reads target a commit directly and need no branch.
 pub fn host_manager<'a, DB: Database>(
     store: &HostStore,
     branch: BranchId,
