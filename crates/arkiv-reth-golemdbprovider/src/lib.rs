@@ -30,7 +30,7 @@ use alloy_eips::{BlockHashOrNumber, BlockId, BlockNumHash, BlockNumberOrTag};
 use alloy_primitives::{Address, B256, BlockHash, BlockNumber, TxHash, TxNumber};
 use alloy_rpc_types_engine::ForkchoiceState;
 use arkiv_interfaces::store::{
-    CommitId, SegmentAddress, SegmentKey, SegmentOrdinal, SegmentRow, Store,
+    CommitId, SegmentAddress, SegmentKey, SegmentOrdinal, SegmentRow, Store, StoreError,
 };
 use arkiv_reth_statemanager::{
     BlockSeals, GolemAccounts, HostStore, check_genesis_root, prepare_genesis, segments,
@@ -523,9 +523,12 @@ impl<N: ProviderNodeTypes> BlockReader for ArkivProvider<N> {
     /// Falls back to reth for any block the tier cannot produce, including one
     /// whose assembled body does not match its stored header.
     fn block(&self, id: BlockHashOrNumber) -> ProviderResult<Option<Self::Block>> {
-        match self.assembled_block(id)? {
-            Some(block) => Ok(Some(block)),
-            None => self.inner.block(id),
+        match self.assembled_block(id) {
+            // The consensus client asks for many blocks at once, and one error
+            // would fail them all.
+            Err(ProviderError::BlockExpired { .. }) => Ok(None),
+            Ok(None) => self.inner.block(id),
+            block => block,
         }
     }
 
@@ -701,7 +704,7 @@ impl<N: ProviderNodeTypes> TransactionsProvider for ArkivProvider<N> {
         )))
     }
 
-    /// A block's transactions, read by the names its `blocks` row carries.
+    /// A block's transactions, in order: the rows its commit appended.
     fn transactions_by_block(
         &self,
         id: BlockHashOrNumber,
@@ -709,22 +712,13 @@ impl<N: ProviderNodeTypes> TransactionsProvider for ArkivProvider<N> {
         let Some(block_hash) = self.block_hash_of(id)? else {
             return self.inner.transactions_by_block(id);
         };
-        let Some(hashes) = self.block_transaction_hashes(block_hash)? else {
+        let Some(rows) = self.block_rows(segments::TRANSACTIONS, block_hash)? else {
             return self.inner.transactions_by_block(id);
         };
-        let mut transactions = Vec::with_capacity(hashes.len());
-        for hash in hashes {
-            // A block that names a transaction the store does not have is a
-            // half-written block, which adoption is supposed to make
-            // impossible. Loud rather than a short list.
-            let (transaction, _, _) = self.stored_transaction(hash)?.ok_or_else(|| {
-                ProviderError::other(std::io::Error::other(format!(
-                    "block {block_hash} names transaction {hash}, which is not stored"
-                )))
-            })?;
-            transactions.push(transaction);
-        }
-        Ok(Some(transactions))
+        rows.iter()
+            .map(|row| Self::decode_transaction_row(row).map(|(transaction, _, _)| transaction))
+            .collect::<ProviderResult<_>>()
+            .map(Some)
     }
 
     fn transactions_by_block_range(
@@ -825,7 +819,7 @@ impl<N: ProviderNodeTypes> ReceiptProvider for ArkivProvider<N> {
         }
     }
 
-    /// A block's receipts, in transaction order, read by the same names.
+    /// A block's receipts, in transaction order: the rows its commit appended.
     fn receipts_by_block(
         &self,
         block: BlockHashOrNumber,
@@ -833,19 +827,13 @@ impl<N: ProviderNodeTypes> ReceiptProvider for ArkivProvider<N> {
         let Some(block_hash) = self.block_hash_of(block)? else {
             return self.inner.receipts_by_block(block);
         };
-        let Some(hashes) = self.block_transaction_hashes(block_hash)? else {
+        let Some(rows) = self.block_rows(segments::RECEIPTS, block_hash)? else {
             return self.inner.receipts_by_block(block);
         };
-        let mut receipts = Vec::with_capacity(hashes.len());
-        for hash in hashes {
-            let receipt = self.stored_receipt(hash)?.ok_or_else(|| {
-                ProviderError::other(std::io::Error::other(format!(
-                    "block {block_hash} names transaction {hash}, whose receipt is not stored"
-                )))
-            })?;
-            receipts.push(receipt);
-        }
-        Ok(Some(receipts))
+        rows.iter()
+            .map(|row| Self::decode_receipt_row(row))
+            .collect::<ProviderResult<_>>()
+            .map(Some)
     }
 
     fn receipts_by_tx_range(
@@ -1234,27 +1222,58 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
         let Some(block) = self.assembled_block(block_hash.into())? else {
             return Ok(None);
         };
-        let Some(hashes) = self.block_transaction_hashes(block_hash)? else {
+        let Some(rows) = self.block_rows(segments::TRANSACTIONS, block_hash)? else {
             return Ok(None);
         };
-        let mut senders = Vec::with_capacity(hashes.len());
-        for hash in hashes {
-            let (_, sender, _) = self.stored_transaction(hash)?.ok_or_else(|| {
-                ProviderError::other(std::io::Error::other(format!(
-                    "block {block_hash} names transaction {hash}, which is not stored"
-                )))
-            })?;
-            senders.push(sender);
-        }
+        let senders = rows
+            .iter()
+            .map(|row| Self::decode_transaction_row(row).map(|(_, sender, _)| sender))
+            .collect::<ProviderResult<_>>()?;
         Ok(Some(RecoveredBlock::new(block, senders, block_hash)))
+    }
+
+    /// The rows `block` has in `segment`, in transaction order, or `None` if
+    /// the store has no such block. A block is one commit, so its rows are kept
+    /// or pruned together.
+    fn block_rows(
+        &self,
+        segment: &str,
+        block: BlockHash,
+    ) -> ProviderResult<Option<Vec<SegmentRow>>> {
+        // Block 0 has a commit but no `blocks` row: it is reth's to answer.
+        let Some(header) = self.stored_header(block)? else {
+            return Ok(None);
+        };
+        let rows = self.store.commit_by_tag(block.0).and_then(|commit| {
+            commit
+                .map(|commit| self.store.segment_rows_of(segment, commit))
+                .transpose()
+        });
+        match rows {
+            Ok(rows) => Ok(rows),
+            Err(StoreError::Pruned) => Err(ProviderError::BlockExpired {
+                requested: header.number(),
+                earliest_available: self.oldest_block_kept()?,
+            }),
+            Err(e) => Err(ProviderError::other(std::io::Error::other(format!(
+                "golemdb segment_rows_of({segment}): {e:?}"
+            )))),
+        }
+    }
+
+    /// The block of the oldest transaction kept, or the head if none are.
+    /// Receipts are pruned with their transactions, so this holds for them too.
+    fn oldest_block_kept(&self) -> ProviderResult<BlockNumber> {
+        let Some((_, row)) = blocks::oldest_kept(&self.store, segments::TRANSACTIONS)? else {
+            return self.best_block_number();
+        };
+        let (_, _, block) = Self::decode_transaction_row(&row)?;
+        self.block_number(block)?
+            .ok_or(ProviderError::BlockHashNotFound(block))
     }
 
     /// The transaction hashes a block contains, in order, from its `blocks`
     /// row. `None` if the store has no such block.
-    ///
-    /// These are what turn every block-addressed read into a set of point
-    /// reads by name: the *n*th hash names the *n*th transaction and the *n*th
-    /// receipt.
     fn block_transaction_hashes(&self, hash: BlockHash) -> ProviderResult<Option<Vec<B256>>> {
         let Some(row) = self.stored_block_row(hash)? else {
             return Ok(None);

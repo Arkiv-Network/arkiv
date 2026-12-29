@@ -6,16 +6,14 @@
 //! nodes with no dev miner: they ask a node for a payload over the Engine API,
 //! empty some payloads, and hand the same blocks to every node.
 
-use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alloy_primitives::{Address, B256, Bloom, Bytes};
 use alloy_provider::Provider;
 use alloy_rpc_types_engine::{
-    CancunPayloadFields, Claims, ExecutionPayload, ExecutionPayloadSidecar, ExecutionPayloadV3,
-    JwtSecret, PraguePayloadFields,
+    CancunPayloadFields, ExecutionPayload, ExecutionPayloadSidecar, ExecutionPayloadV3,
+    PraguePayloadFields,
 };
 use alloy_signer_local::PrivateKeySigner;
 use arkiv_harness::{ArkivClient, DEV_KEY_0, Node, NodeBuilder, connect};
@@ -50,41 +48,9 @@ async fn spawn() -> (Node, ArkivClient<impl Provider + Clone>) {
     (node, client)
 }
 
-/// One Engine API call, authenticated with the node's JWT secret. The whole
-/// JSON-RPC reply, error included.
-fn engine(node: &Node, method: &str, params: Value) -> Value {
-    let secret = JwtSecret::from_file(&node.datadir().join("jwt.hex")).expect("jwt.hex");
-    let iat = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("time")
-        .as_secs();
-    let token = secret.encode(&Claims { iat, exp: None }).expect("jwt");
-    let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
-    let mut stream = TcpStream::connect(("127.0.0.1", node.authrpc_port())).expect("authrpc");
-    write!(
-        stream,
-        "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-    .expect("send");
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).expect("receive");
-    let (_, reply) = raw.split_once("\r\n\r\n").expect("an HTTP body");
-    serde_json::from_str(reply.trim()).expect("a JSON body")
-}
-
-/// The result of an Engine API call that must not fail.
-fn result(node: &Node, method: &str, params: Value) -> Value {
-    let reply = engine(node, method, params);
-    assert!(reply.get("error").is_none(), "{method}: {reply}");
-    reply["result"].clone()
-}
-
 /// The payload `node` builds on `parent`.
 fn build(node: &Node, parent: B256, timestamp: u64) -> Value {
-    let fcu = result(
-        node,
+    let fcu = node.engine(
         "engine_forkchoiceUpdatedV3",
         json!([
             {"headBlockHash": parent, "safeBlockHash": parent, "finalizedBlockHash": parent},
@@ -94,7 +60,7 @@ fn build(node: &Node, parent: B256, timestamp: u64) -> Value {
         ]),
     );
     assert_eq!(fcu["payloadStatus"]["status"], "VALID", "{fcu}");
-    result(node, "engine_getPayloadV5", json!([fcu["payloadId"]]))["executionPayload"].clone()
+    node.engine("engine_getPayloadV5", json!([fcu["payloadId"]]))["executionPayload"].clone()
 }
 
 /// `payload` with no transactions, and the header fields that follow from them
@@ -149,11 +115,7 @@ fn honest(node: &Node, payload: &mut Value) -> B256 {
 }
 
 fn submit(node: &Node, payload: &Value) -> Value {
-    result(
-        node,
-        "engine_newPayloadV4",
-        json!([payload, [], B256::ZERO, []]),
-    )
+    node.engine("engine_newPayloadV4", json!([payload, [], B256::ZERO, []]))
 }
 
 /// Validate `payload` on `node` and make it the head.
@@ -164,8 +126,7 @@ fn give(node: &Node, payload: &Value, hash: B256) {
 }
 
 fn make_head(node: &Node, hash: B256) {
-    let fcu = result(
-        node,
+    let fcu = node.engine(
         "engine_forkchoiceUpdatedV3",
         json!([{"headBlockHash": hash, "safeBlockHash": hash, "finalizedBlockHash": hash}, Value::Null]),
     );

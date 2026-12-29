@@ -1531,6 +1531,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-provider",
  "alloy-rpc-types",
+ "alloy-rpc-types-engine",
  "alloy-signer-local",
  "alloy-sol-types",
  "arkiv-bindings",
