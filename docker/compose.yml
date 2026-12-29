@@ -22,7 +22,8 @@ services:
       ARKIV_STORE_PATH: /data/golemdb
       # How many past blocks' state GolemDB keeps: `min-retention` (the default)
       # for the genesis min_retention, a number at least that large, or `archive`
-      # for every block's. Blocks, transactions and receipts are kept in full.
+      # for every block's. Transactions and receipts are kept in full unless
+      # ARKIV_STORE_TX_HISTORY sets a number of blocks.
       ARKIV_STORE_HISTORY: min-retention
     command:
       - node

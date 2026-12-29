@@ -94,10 +94,25 @@ Unconfigured stores fail pricing inspection; test fixtures must supply values.
 `config.arkiv.golemdb.min_retention` is the fewest past blocks whose state every
 node of the chain keeps; both shipped files set 256. `ARKIV_STORE_HISTORY` sets
 how many a node keeps: `min-retention` (the default), a number at least that
-large, or `archive` for every block's state. Blocks, transactions and receipts
-are kept in full. Commit tags are never pruned: each holds its commit's block
-hash and state root. GolemDB commits `min_retention` at genesis, so changing it
-changes the genesis hash.
+large, or `archive` for every block's state. Commit tags are never pruned: each
+holds its commit's block hash and state root. GolemDB commits `min_retention` at
+genesis, so changing it changes the genesis hash.
+
+`ARKIV_STORE_TX_HISTORY` sets how many blocks' transactions, receipts and logs
+a node keeps: `all` (the default), or a number no smaller than `min_retention`.
+Pruning is permanent: going back to `all` does not restore what is gone. Space is
+freed in steps: files are deleted whole, and each covers 500,000 blocks. The
+store keeps every header, but `eth_getHeaderByNumber` refuses a pruned block's.
+Until golemdb#239, a node that prunes transactions still reports block 0 as its
+earliest, so peers ask it for blocks it no longer has, and `eth_getLogs` from
+`earliest` is refused.
+
+Keep `all` on:
+
+- nodes that new nodes sync from, which need the full history;
+- block producers, until the old purge is removed (#395): if its
+  `arkiv-pruning.db` is lost or falls too far behind, it needs the pruned blocks,
+  and expired entities are no longer purged.
 
 ## 3. Target file format (partly planned)
 

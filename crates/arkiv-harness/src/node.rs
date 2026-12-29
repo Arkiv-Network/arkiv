@@ -11,14 +11,17 @@
 //! is GolemDB, in a directory inside the datadir, as in production.
 
 use std::fs::File;
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alloy_provider::Provider;
+use alloy_rpc_types_engine::{Claims, JwtSecret};
+use serde_json::{Value, json};
 
 use crate::ArkivClient;
 
@@ -301,6 +304,33 @@ impl Node {
     /// Whether the process is currently running.
     pub fn is_running(&self) -> bool {
         self.child.is_some()
+    }
+
+    /// The result of one Engine API call, authenticated with the node's JWT
+    /// secret. Panics if the node answers with an error.
+    pub fn engine(&self, method: &str, params: Value) -> Value {
+        let secret = JwtSecret::from_file(&self.datadir.join("jwt.hex")).expect("jwt.hex");
+        let iat = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_secs();
+        let token = secret.encode(&Claims { iat, exp: None }).expect("jwt");
+        let body =
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", self.authrpc_port)).expect("authrpc");
+        write!(
+            stream,
+            "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("send");
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).expect("receive");
+        let (_, reply) = raw.split_once("\r\n\r\n").expect("an HTTP body");
+        let reply: Value = serde_json::from_str(reply.trim()).expect("a JSON body");
+        assert!(reply.get("error").is_none(), "{method}: {reply}");
+        reply["result"].clone()
     }
 
     /// Block until `client` gets an answer to `eth_chainId`, or panic — as soon

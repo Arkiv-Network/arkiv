@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use alloy_primitives::{Address, B256, Bytes};
 use alloy_provider::Provider;
+use alloy_rpc_types::Filter;
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::SolEvent;
 use arkiv_bindings::{Attribute, AttributeValue, IEntityRegistry, Ident32, Operation};
@@ -678,6 +679,79 @@ async fn a_node_restarts_on_a_prefilled_store_after_pruning_block_zero() {
     let work = prefilled_with(&[], |dir| lower_min_retention(&dir.join("genesis.json")));
     let dir = work.path();
     restart_after_block_zero_is_pruned(&dir.join("genesis.json"), &dir.join("golemdb")).await;
+}
+
+/// A block older than `ARKIV_STORE_TX_HISTORY` keeps is refused as pruned,
+/// and so are its receipts and logs. So is its header, though the store has
+/// it: reth reads the whole block to serve one. The Engine API answers `null`
+/// for it instead, and still returns the other blocks of the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_with_pruned_transactions_is_refused_as_pruned() {
+    let signer: PrivateKeySigner = DEV_KEY_0.parse().unwrap();
+    let work = prefilled_with(&[signer.address()], |dir| {
+        lower_min_retention(&dir.join("genesis.json"));
+    });
+    let mut node = NodeBuilder::new(BIN)
+        .chain(work.path().join("genesis.json"))
+        .golemdb_path(work.path().join("golemdb"))
+        .env("ARKIV_STORE_TX_HISTORY", RETENTION_WINDOW.to_string())
+        // Slow enough that the recent block is still kept after the restart.
+        .block_time("1s")
+        .spawn();
+    let client = connect(&node.http_url(), signer);
+    node.wait_ready(&client, READY).await;
+    let create = || client.execute(vec![Operation::create(0, 0, 100_000, 0, vec![])]);
+    let old = create().await;
+    let block = old.block_number.expect("a mined receipt");
+    client
+        .wait_for_block(block + 2 * RETENTION_WINDOW, READY)
+        .await;
+    let recent = create().await;
+
+    // reth caches recent blocks, so read them from a fresh process.
+    node.terminate();
+    node.restart();
+    node.wait_ready(&client, READY).await;
+    let provider = client.provider();
+    let kept = provider
+        .get_transaction_receipt(recent.transaction_hash)
+        .await;
+    assert!(kept.unwrap().is_some(), "a recent receipt is kept");
+
+    let count = recent.block_number.expect("a mined receipt") - block + 1;
+    let hashes = json!([[old.block_hash, recent.block_hash]]);
+    let range = json!([format!("{block:#x}"), format!("{count:#x}")]);
+    for (method, params) in [
+        ("engine_getPayloadBodiesByHashV1", hashes),
+        ("engine_getPayloadBodiesByRangeV1", range),
+    ] {
+        let reply = node.engine(method, params);
+        let bodies = reply.as_array().expect("a list of bodies");
+        assert!(bodies[0].is_null(), "{method}: the old block is pruned");
+        let last = &bodies[bodies.len() - 1];
+        assert!(last["transactions"].is_array(), "{method}: {last}");
+    }
+
+    let number = [format!("{block:#x}")];
+    let logs = Filter::new().select(block);
+    let reads = [
+        provider
+            .raw_request::<_, Value>("eth_getHeaderByNumber".into(), number)
+            .await
+            .map(drop),
+        provider.get_block_by_number(block.into()).await.map(drop),
+        provider.get_block_receipts(block.into()).await.map(drop),
+        provider.get_logs(&logs).await.map(drop),
+    ];
+    for read in reads {
+        let error = read.expect_err("the block is pruned").to_string();
+        assert!(error.contains("pruned history unavailable"), "{error}");
+    }
+    // By hash, nothing tells a pruned transaction from an unknown one.
+    let transaction = provider.get_transaction_by_hash(old.transaction_hash).await;
+    assert!(transaction.unwrap().is_none());
+    let receipt = provider.get_transaction_receipt(old.transaction_hash).await;
+    assert!(receipt.unwrap().is_none());
 }
 
 /// A prefill stopped by a bad archive resumes, once the archive is fixed,

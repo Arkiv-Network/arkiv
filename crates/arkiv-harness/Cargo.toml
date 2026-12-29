@@ -15,6 +15,7 @@ alloy-primitives.workspace = true
 alloy-provider.workspace = true
 alloy-network.workspace = true
 alloy-rpc-types.workspace = true
+alloy-rpc-types-engine = { workspace = true, features = ["jwt"] }
 alloy-signer-local.workspace = true
 alloy-sol-types.workspace = true
 arkiv-bindings.workspace = true

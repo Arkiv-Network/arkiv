@@ -17,7 +17,7 @@ pub(crate) fn block_row(
     store: &HostStore,
     ordinal: SegmentOrdinal,
 ) -> ProviderResult<Option<SegmentRow>> {
-    Ok(match read(store, ordinal)? {
+    Ok(match read(store, segments::BLOCKS, ordinal)? {
         Row::Kept(row) => Some(row),
         Row::Pruned | Row::PastEnd => None,
     })
@@ -37,7 +37,7 @@ pub(crate) fn blocks_base(
     if let Some(base) = cache.get() {
         return Ok(Some(*base));
     }
-    let Some((ordinal, row)) = oldest_kept(store)? else {
+    let Some((ordinal, row)) = oldest_kept(store, segments::BLOCKS)? else {
         return Ok(None);
     };
     let number = number_of(&row)?;
@@ -50,16 +50,19 @@ pub(crate) fn blocks_base(
     Ok(Some(base))
 }
 
-/// The oldest `blocks` row the store keeps, with its ordinal.
+/// The oldest row of `segment` the store keeps, with its ordinal.
 ///
 /// Rows are pruned below some ordinal and kept from it on, so it is found by
 /// galloping to an ordinal that is not pruned and bisecting below it: a few
-/// dozen reads, once per process.
+/// dozen reads.
 ///
 /// ToDo: The current implementation is inefficient, this can be replaced with a direct call
 /// to GolemDB's API once https://github.com/Arkiv-Network/golemdb/issues/239 is implemented.
-fn oldest_kept(store: &HostStore) -> ProviderResult<Option<(SegmentOrdinal, SegmentRow)>> {
-    let mut found = read(store, 0)?;
+pub(crate) fn oldest_kept(
+    store: &HostStore,
+    segment: &str,
+) -> ProviderResult<Option<(SegmentOrdinal, SegmentRow)>> {
+    let mut found = read(store, segment, 0)?;
     if !matches!(found, Row::Pruned) {
         return Ok(kept_at(0, found));
     }
@@ -67,18 +70,18 @@ fn oldest_kept(store: &HostStore) -> ProviderResult<Option<(SegmentOrdinal, Segm
     let mut low = 0;
     let mut high = 1;
     loop {
-        found = read(store, high)?;
+        found = read(store, segment, high)?;
         if !matches!(found, Row::Pruned) {
             break;
         }
         low = high;
         high = high
             .checked_mul(2)
-            .ok_or_else(|| failure("every blocks row is pruned".to_owned()))?;
+            .ok_or_else(|| failure(format!("every {segment} row is pruned")))?;
     }
     while high - low > 1 {
         let middle = low + (high - low) / 2;
-        match read(store, middle)? {
+        match read(store, segment, middle)? {
             Row::Pruned => low = middle,
             row => {
                 high = middle;
@@ -96,7 +99,7 @@ fn kept_at(ordinal: SegmentOrdinal, row: Row) -> Option<(SegmentOrdinal, Segment
     }
 }
 
-/// What the store holds at one ordinal of the segment.
+/// What the store holds at one ordinal of a segment.
 enum Row {
     Kept(SegmentRow),
     /// Older than the store keeps.
@@ -104,13 +107,13 @@ enum Row {
     PastEnd,
 }
 
-fn read(store: &HostStore, ordinal: SegmentOrdinal) -> ProviderResult<Row> {
-    match store.segment_get(segments::BLOCKS, SegmentAddress::Ordinal(ordinal)) {
+fn read(store: &HostStore, segment: &str, ordinal: SegmentOrdinal) -> ProviderResult<Row> {
+    match store.segment_get(segment, SegmentAddress::Ordinal(ordinal)) {
         Ok(Some(row)) => Ok(Row::Kept(row)),
         Ok(None) => Ok(Row::PastEnd),
         Err(StoreError::Pruned) => Ok(Row::Pruned),
         Err(e) => Err(failure(format!(
-            "golemdb segment_get(blocks, #{ordinal}): {e:?}"
+            "golemdb segment_get({segment}, #{ordinal}): {e:?}"
         ))),
     }
 }
