@@ -1,8 +1,7 @@
 //! [`ArkivStateProvider`] — the first trait group to come off reth.
 //!
 //! A `StateProvider` is what answers `eth_getBalance`, what the txpool checks a
-//! sender against, and what reth's block executor reads through. Three of its
-//! seventeen methods are account-shaped, and those three now read GolemDB:
+//! sender against, and what reth's block executor reads through.
 //!
 //! | method | answered by |
 //! | --- | --- |
@@ -10,8 +9,8 @@
 //! | `storage` | always `None` — Arkiv runs no EVM |
 //! | `bytecode_by_hash` | always `None`, for the same reason |
 //!
-//! The other fourteen are trie-shaped or about block hashes, and still
-//! delegate. They follow in their own PRs (#145).
+//! Account reads can use any retained commit. RPC calls and gas estimates
+//! require the head commit because GolemDB only opens branches there.
 //!
 //! # Which commit a provider reads at
 //!
@@ -183,6 +182,17 @@ impl StateProvider for ArkivStateProvider {
         _storage_key: StorageKey,
     ) -> ProviderResult<Option<StorageValue>> {
         Ok(None)
+    }
+
+    /// GolemDB can read retained commits, but execution opens a branch at head.
+    /// Compare commits so an explicit number or hash naming the head works too.
+    fn ensure_rpc_execution_allowed(&self) -> ProviderResult<()> {
+        if self.accounts.at() != self.store.head() {
+            return Err(ProviderError::other(std::io::Error::other(
+                "Arkiv only supports RPC execution at the chain head",
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -474,6 +484,24 @@ mod tests {
 
         commit_block(&store, 9);
         assert_eq!(balance(&block).unwrap(), U256::from(5));
+    }
+
+    #[test]
+    fn rpc_execution_requires_the_current_commit() {
+        let dir = TempDir::new().unwrap();
+        let (store, commit) = store_with_alice(&dir, 1, 5);
+        let block = genesis_state(&store, commit);
+        let latest = latest_state(&store, commit);
+        block.ensure_rpc_execution_allowed().unwrap();
+        latest.ensure_rpc_execution_allowed().unwrap();
+
+        commit_block(&store, 9);
+        assert!(block.ensure_rpc_execution_allowed().is_err());
+        assert!(latest.ensure_rpc_execution_allowed().is_err());
+        assert_eq!(balance(&block).unwrap(), U256::from(5));
+        latest_state(&store, store.head())
+            .ensure_rpc_execution_allowed()
+            .unwrap();
     }
 
     #[test]

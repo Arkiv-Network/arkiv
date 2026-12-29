@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use alloy_network::TransactionBuilder;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_provider::Provider;
-use alloy_rpc_types::TransactionRequest;
+use alloy_rpc_types::{BlockId, TransactionRequest};
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{SolCall, SolEvent};
 use arkiv_bindings::{
@@ -316,6 +316,85 @@ async fn nonces_view_tracks_creates_over_a_live_node() {
     client.execute(vec![op(), op()]).await;
     assert_eq!(registry.entityNonce(caller).call().await.unwrap(), 2);
     assert_eq!(registry.entityNonce(stranger).call().await.unwrap(), 0);
+}
+
+/// The same block can be used for execution while it is head and for reads
+/// after the next block commits. A simulation must never silently use the new head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rpc_execution_requires_head_but_historical_reads_still_work() {
+    use serde_json::json;
+
+    let (_node, client, owner) = spawn_dev_mining_on_demand(DEV_KEY_0).await;
+    let provider = client.provider();
+    let create = || create_op(100, Bytes::new(), vec![]);
+    let first = client.execute(vec![create()]).await;
+    let selectors = [
+        BlockId::number(first.block_number.unwrap()),
+        BlockId::hash(first.block_hash.unwrap()),
+    ];
+    let balance = provider.get_balance(owner).await.unwrap();
+    let nonce = provider.get_transaction_count(owner).await.unwrap();
+    let call = json!({
+        "from": owner,
+        "to": ARKIV_ADDRESS,
+        "data": Bytes::from(IEntityRegistry::entityNonceCall { owner }.abi_encode()),
+    });
+    let requests = |at: BlockId| {
+        [
+            ("eth_call", json!([call, at])),
+            ("eth_estimateGas", json!([call, at])),
+            ("eth_createAccessList", json!([call, at])),
+            (
+                "eth_callMany",
+                json!([[{"transactions": [call]}], {"blockNumber": at}]),
+            ),
+            (
+                "eth_simulateV1",
+                json!([{"blockStateCalls": [{"calls": [call]}]}, at]),
+            ),
+        ]
+    };
+    for at in selectors {
+        for (method, params) in requests(at) {
+            provider
+                .raw_request::<_, serde_json::Value>(method.into(), params)
+                .await
+                .unwrap_or_else(|err| panic!("{method} at head {at:?}: {err}"));
+        }
+    }
+
+    client.execute(vec![create()]).await;
+    let registry = IEntityRegistry::new(ARKIV_ADDRESS, provider);
+    assert_eq!(registry.entityNonce(owner).call().await.unwrap(), 2);
+    assert_eq!(
+        provider.get_transaction_count(owner).await.unwrap(),
+        nonce + 1
+    );
+    for at in selectors {
+        assert_eq!(
+            provider.get_balance(owner).block_id(at).await.unwrap(),
+            balance
+        );
+        assert_eq!(
+            provider
+                .get_transaction_count(owner)
+                .block_id(at)
+                .await
+                .unwrap(),
+            nonce
+        );
+        for (method, params) in requests(at) {
+            let err = provider
+                .raw_request::<_, serde_json::Value>(method.into(), params)
+                .await
+                .expect_err("execution against a past block must fail");
+            assert_eq!(
+                err.as_error_resp().expect("RPC error").message,
+                "Arkiv only supports RPC execution at the chain head",
+                "{method} at {at:?}"
+            );
+        }
+    }
 }
 
 /// Business-rule failures surface as ABI-encoded `IEntityRegistry` errors in
@@ -1590,6 +1669,53 @@ async fn write_path_ops_over_a_live_node() {
         client.entity_count(None, None).await,
         3,
         "delete drops the count"
+    );
+}
+
+/// `earliest` and `0x0` both name genesis, even as the retention window moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn earliest_reads_genesis_until_it_is_pruned() {
+    let mut genesis = genesis_json();
+    genesis["config"]["arkiv"] = arkiv_section("keccak-256");
+    genesis["config"]["arkiv"]["golemdb"]["min_retention"] = 1.into();
+    let path = genesis_file(&genesis);
+    let builder = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))
+        .chain(&path)
+        .env("ARKIV_STORE_HISTORY", "1")
+        .mine_on_transaction();
+    let (_node, client, sender) = spawn_dev_with(builder, DEV_KEY_0).await;
+    let _ = std::fs::remove_file(path);
+    let provider = client.provider();
+    let balance = provider.get_balance(sender).await.unwrap();
+
+    mine_block(&client).await;
+    assert!(provider.get_balance(sender).await.unwrap() < balance);
+    assert_eq!(provider.get_transaction_count(sender).await.unwrap(), 1);
+    assert_eq!(
+        provider.get_balance(sender).number(0).await.unwrap(),
+        balance
+    );
+    assert_eq!(
+        provider.get_balance(sender).earliest().await.unwrap(),
+        balance
+    );
+    assert_eq!(
+        provider
+            .get_transaction_count(sender)
+            .earliest()
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Wait for adoption of the second block before checking that genesis is gone.
+    mine_block(&client).await;
+    assert_eq!(provider.get_transaction_count(sender).await.unwrap(), 2);
+    let zero = provider.get_balance(sender).number(0).await.unwrap_err();
+    let earliest = provider.get_balance(sender).earliest().await.unwrap_err();
+    assert_eq!(
+        earliest.as_error_resp().expect("RPC error").message,
+        zero.as_error_resp().expect("RPC error").message
     );
 }
 
