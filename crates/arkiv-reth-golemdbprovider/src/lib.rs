@@ -1106,6 +1106,11 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
     /// a right one. A block *behind* the store's head is refused for the same
     /// reason: its tag is gone, so its state is older than the store keeps.
     fn unadopted(&self, hash: BlockHash) -> ProviderResult<CommitId> {
+        // Genesis is tagged before the node starts. A missing tag means its
+        // state is gone, even if reth still reports genesis as its head.
+        if hash == self.chain_spec().genesis_hash() {
+            return Err(ProviderError::StateForHashNotFound(hash));
+        }
         if self.inner.chain_info()?.best_hash == hash {
             return self.tip_commit();
         }
@@ -1615,10 +1620,12 @@ impl<N: ProviderNodeTypes> StateProviderFactory for ArkivProvider<N> {
     ) -> ProviderResult<StateProviderBox> {
         match number_or_tag {
             BlockNumberOrTag::Number(number) => self.numbered_block_state(number),
-            // Every other tag resolves to a block the node considers current.
-            // Arkiv commits only blocks it will not reorg, so latest, safe and
-            // finalized are all reth's head, once committed.
-            _ => self.latest_state(self.tip_commit()?),
+            // `earliest` names genesis even after its state has been pruned.
+            BlockNumberOrTag::Earliest => self.numbered_block_state(0),
+            BlockNumberOrTag::Latest
+            | BlockNumberOrTag::Safe
+            | BlockNumberOrTag::Finalized
+            | BlockNumberOrTag::Pending => self.latest(),
         }
     }
 

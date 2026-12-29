@@ -1672,6 +1672,53 @@ async fn write_path_ops_over_a_live_node() {
     );
 }
 
+/// `earliest` and `0x0` both name genesis, even as the retention window moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn earliest_reads_genesis_until_it_is_pruned() {
+    let mut genesis = genesis_json();
+    genesis["config"]["arkiv"] = arkiv_section("keccak-256");
+    genesis["config"]["arkiv"]["golemdb"]["min_retention"] = 1.into();
+    let path = genesis_file(&genesis);
+    let builder = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))
+        .chain(&path)
+        .env("ARKIV_STORE_HISTORY", "1")
+        .mine_on_transaction();
+    let (_node, client, sender) = spawn_dev_with(builder, DEV_KEY_0).await;
+    let _ = std::fs::remove_file(path);
+    let provider = client.provider();
+    let balance = provider.get_balance(sender).await.unwrap();
+
+    mine_block(&client).await;
+    assert!(provider.get_balance(sender).await.unwrap() < balance);
+    assert_eq!(provider.get_transaction_count(sender).await.unwrap(), 1);
+    assert_eq!(
+        provider.get_balance(sender).number(0).await.unwrap(),
+        balance
+    );
+    assert_eq!(
+        provider.get_balance(sender).earliest().await.unwrap(),
+        balance
+    );
+    assert_eq!(
+        provider
+            .get_transaction_count(sender)
+            .earliest()
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Wait for adoption of the second block before checking that genesis is gone.
+    mine_block(&client).await;
+    assert_eq!(provider.get_transaction_count(sender).await.unwrap(), 2);
+    let zero = provider.get_balance(sender).number(0).await.unwrap_err();
+    let earliest = provider.get_balance(sender).earliest().await.unwrap_err();
+    assert_eq!(
+        earliest.as_error_resp().expect("RPC error").message,
+        zero.as_error_resp().expect("RPC error").message
+    );
+}
+
 /// Historical entity reads (`arkiv_getEntity` as of a past block): an entity
 /// updated at the tip still reads its original value as of the block it was
 /// created in, and an entity that has expired still reads as it was in the
