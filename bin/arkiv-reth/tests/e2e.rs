@@ -3016,7 +3016,7 @@ async fn a_bad_arkiv_section_stops_the_node() {
 }
 
 /// On GolemDB, the store's genesis must have block 0's `stateRoot`. A store
-/// with this chain's settings and genesis tag, but other accounts, has another
+/// with this chain's settings but other accounts has another
 /// root and is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_golemdb_store_with_another_genesis_root_is_refused() {
@@ -3027,14 +3027,14 @@ async fn a_golemdb_store_with_another_genesis_root_is_refused() {
         .spawn();
     let client = arkiv_harness::connect_reader(&node.http_url());
     node.wait_ready(&client, READY).await;
-    let genesis_hash = client
+    let mut header = client
         .provider()
         .get_block_by_number(0.into())
         .await
-        .expect("eth_getBlockByNumber")
-        .expect("block 0")
+        .unwrap()
+        .unwrap()
         .header
-        .hash;
+        .inner;
     node.terminate();
 
     let directory = node.datadir().join("golemdb");
@@ -3061,12 +3061,17 @@ async fn a_golemdb_store_with_another_genesis_root_is_refused() {
     };
     let branch = OwnedBranch::begin(&store).unwrap();
     write_alloc(&store, branch.id(), [other]).unwrap();
-    branch.commit_tagged(genesis_hash.0).unwrap();
+    arkiv_reth_statemanager::BlockCommits::default()
+        .commit_genesis(branch, |root| {
+            header.state_root = root;
+            Ok(header)
+        })
+        .unwrap();
     drop(store);
 
     node.restart();
     let log = refusal(&mut node).await;
-    assert!(log.contains("does not hold this genesis"), "{log}");
+    assert!(log.contains("the Arkiv store holds another chain"), "{log}");
 }
 
 /// EIP-1559 accounting end to end: the sender's balance drops by

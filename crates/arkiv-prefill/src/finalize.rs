@@ -1,8 +1,8 @@
 //! Finalizing a prefill: the commit that becomes block 0.
 //!
 //! Finalization seals a commit with no state changes. The genesis file uses
-//! the sealed root to construct the header. Its row and commit tag are both
-//! outside the state root and are published together with the sealed state.
+//! the sealed root to construct the header. The header row is outside the
+//! state root and is published together with the sealed state.
 //!
 //! [`set_prefilled_root`] writes the root into the genesis file.
 
@@ -80,21 +80,13 @@ pub fn finalize(
     })
 }
 
-/// A finalized store's block 0: its root and the hash it is tagged with. It is
-/// the commit after the last archive, `total + 2`.
+/// Recover the finalized root even if the genesis file write failed.
 fn finalized_block_zero(store: &HostStore) -> Result<(B256, B256)> {
     let counters = prefill::read(&**store, ReadTarget::Commit(store.head()))
         .map_err(|e| eyre!("read the prefill record: {e:?}"))?
         .ok_or_else(|| eyre!("the store has no prefill record"))?;
-    let commit = BlockCommits::after_prefill(counters.total)?.genesis();
-    let root = store
-        .commit_hash(commit)
-        .map_err(|e| eyre!("read block 0's root: {e:?}"))?;
-    let tag = store
-        .tag_of(commit)
-        .map_err(|e| eyre!("read block 0's tag: {e:?}"))?
-        .ok_or_else(|| eyre!("commit {} has no block 0 tag", commit.0))?;
-    Ok((B256::from(root), B256::from(tag)))
+    let header = BlockCommits::after_prefill(counters.total)?.genesis_header(store)?;
+    Ok((header.state_root, header.hash_slow()))
 }
 
 /// The genesis file `genesis` with `config.arkiv.prefilledBlockZeroStateRoot`
@@ -183,7 +175,7 @@ mod tests {
     use alloy_primitives::U256;
     use arkiv_interfaces::store::CommitId;
     use arkiv_reth_chainspec::ArkivChainSpec;
-    use arkiv_reth_statemanager::{GenesisAccount, check_genesis_root, prepare_genesis};
+    use arkiv_reth_statemanager::{GenesisAccount, prepare_genesis};
 
     const GENESIS: [u8; 32] = [0x4f; 32];
 
@@ -239,7 +231,7 @@ mod tests {
         })
     }
 
-    /// After finalizing, the node starts on the store: block 0 is the tagged
+    /// After finalizing, the node starts on the store: block 0 is the finalization
     /// commit, its root is the sealed one, and the prefill record still
     /// matches the genesis file.
     #[test]
@@ -253,7 +245,10 @@ mod tests {
             block_zero(finalized.root).unwrap().hash_slow()
         );
         assert_eq!(
-            store.commit_by_tag(finalized.block_zero.0).unwrap(),
+            BlockCommits::after_prefill(2)
+                .unwrap()
+                .by_hash(&store, finalized.block_zero.0)
+                .unwrap(),
             Some(finalized.commit)
         );
         assert_eq!(
@@ -271,7 +266,14 @@ mod tests {
             .commit(0),
             Some(CommitId(4))
         );
-        check_genesis_root(&store, finalized.block_zero.0, finalized.root.0).unwrap();
+        assert_eq!(
+            BlockCommits::after_prefill(2)
+                .unwrap()
+                .genesis_header(&store)
+                .unwrap()
+                .state_root,
+            finalized.root
+        );
     }
 
     #[test]
@@ -305,10 +307,10 @@ mod tests {
         assert_eq!(reopened.head_header(&store).unwrap(), header);
         for (number, block) in [(0, genesis), (1, header)] {
             let row = store
-                .segment_get(segments::BLOCKS, SegmentAddress::Ordinal(number))
+                .segment_get(segments::HEADERS, SegmentAddress::Ordinal(number))
                 .unwrap()
                 .unwrap();
-            assert_eq!(segments::decode_block(&row).unwrap().header, block);
+            assert_eq!(segments::decode_header(&row).unwrap(), block);
             assert_eq!(
                 reopened.by_hash(&store, block.hash_slow().0).unwrap(),
                 Some(CommitId(4 + number))

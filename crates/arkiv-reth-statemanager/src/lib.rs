@@ -30,12 +30,11 @@ mod testkit;
 pub use accounts::{BalanceAccess, NonceAccess};
 pub use branch::OwnedBranch;
 pub use genesis::{
-    BlockCommits, GenesisAccount, GenesisCommit, StoreState, check_genesis_root, classify,
-    prepare_genesis, write_alloc,
+    BlockCommits, GenesisAccount, GenesisCommit, StoreState, classify, prepare_genesis, write_alloc,
 };
 pub use host::{
     BlockSeals, CommitWaitError, ExecutionKey, HostError, HostStateView, HostStore, host_manager,
 };
 pub use overlay::WriteOverlay;
 pub use provider::{AccountReadError, GolemAccounts, StoredAccount};
-pub use segments::{BLOCKS, RECEIPTS, SegmentWrite, TRANSACTIONS};
+pub use segments::{HEADERS, RECEIPTS, SegmentWrite, TRANSACTIONS};

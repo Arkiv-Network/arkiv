@@ -97,12 +97,24 @@ impl ArkivStateProvider {
         }
     }
 
-    /// The digest the store committed at the point these accounts read.
+    /// Read the header published by this view's commit, including on chains
+    /// with prefill commits before genesis. Knowing its root does not imply
+    /// the account state is still readable.
     fn committed_root(&self) -> ProviderResult<B256> {
-        self.accounts
-            .commit_hash()
-            .map(B256::from)
-            .map_err(|error| self.read_failure(error))
+        let rows = self
+            .store
+            .segment_rows_of(segments::HEADERS, self.accounts.at())
+            .map_err(|error| self.read_failure(AccountReadError::Store(error)))?;
+        let [row] = rows.as_slice() else {
+            return Err(read_error("expected one header at the state view's commit"));
+        };
+        let header = segments::decode_header(row).map_err(ProviderError::other)?;
+        if let View::Block(hash) = self.view
+            && header.hash_slow() != hash
+        {
+            return Err(ProviderError::StateForHashNotFound(hash));
+        }
+        Ok(header.state_root)
     }
 
     /// A failed read, as reth hears of it: a block whose commit GolemDB no
@@ -209,8 +221,7 @@ impl BlockHashReader for ArkivStateProvider {
 /// reaches here is `eth_simulateV1`, whose blocks never seal, and a build that
 /// failed to seal, whose payload the builder then refuses.
 ///
-/// The answer is the digest at the head commit, which the accounts view is
-/// already pinned to: the parent's root.
+/// The answer is the root of the header at the accounts view's commit.
 ///
 /// The updates are empty because there is no trie to update. reth writes them
 /// to its own database, which this node does not keep.
@@ -332,9 +343,6 @@ mod tests {
 
     const ALICE: Address = Address::repeat_byte(0xaa);
 
-    /// The genesis hash used by the account fixture.
-    const GENESIS: BlockHash = BlockHash::repeat_byte(7);
-
     /// A GolemDB store in `dir`, keeping `window` commits besides the head,
     /// with Alice holding `balance`, and the commit it is at.
     fn store_with_alice(dir: &TempDir, window: u64, balance: u64) -> (HostStore, CommitId) {
@@ -356,9 +364,18 @@ mod tests {
                 None,
                 arkiv_golemdb::PricingConfig::zero(),
             ),
-            segments: vec![],
+            segments: segments::ALL
+                .iter()
+                .map(|&(name, columns)| arkiv_golemdb::SegmentSpec {
+                    name: name.into(),
+                    columns,
+                })
+                .collect(),
         };
-        let pruning = Some(arkiv_golemdb::PruningConfig::new(window));
+        let pruning = Some(
+            arkiv_golemdb::PruningConfig::new(window)
+                .with_segment_retention(segments::HEADERS, arkiv_golemdb::SegmentRetention::All),
+        );
         let store: HostStore =
             Arc::new(arkiv_golemdb::GolemDbStore::open(dir.path(), &config, pruning).unwrap());
         let alice = GenesisAccount {
@@ -368,7 +385,15 @@ mod tests {
         };
         let branch = OwnedBranch::begin(&store).unwrap();
         write_alloc(&store, branch.id(), [alice]).unwrap();
-        let commit = branch.commit_tagged(GENESIS.0).unwrap();
+        let commit = arkiv_reth_statemanager::BlockCommits::default()
+            .commit_genesis(branch, |root| {
+                Ok(alloy_consensus::Header {
+                    state_root: root,
+                    ..Default::default()
+                })
+            })
+            .unwrap()
+            .commit;
         (store, commit)
     }
 
@@ -394,7 +419,10 @@ mod tests {
     /// The genesis block's state, at `commit`.
     fn genesis_state(store: &HostStore, commit: CommitId) -> ArkivStateProvider {
         let accounts = GolemAccounts::new(store.clone(), commit);
-        ArkivStateProvider::at_block(store.clone(), accounts, GENESIS)
+        let genesis = arkiv_reth_statemanager::BlockCommits::default()
+            .genesis_header(store)
+            .unwrap();
+        ArkivStateProvider::at_block(store.clone(), accounts, genesis.hash_slow())
     }
 
     /// The latest state, at `commit` for now.
@@ -436,13 +464,21 @@ mod tests {
         let (store, commit) = store_with_alice(&dir, 0, 5);
         let block = genesis_state(&store, commit);
         assert_eq!(balance(&block).unwrap(), U256::from(5));
-        assert!(block.state_root(HashedPostState::default()).is_ok());
+        let genesis = arkiv_reth_statemanager::BlockCommits::default()
+            .genesis_header(&store)
+            .unwrap();
+        assert_eq!(
+            block.state_root(HashedPostState::default()).unwrap(),
+            genesis.state_root
+        );
 
         commit_block(&store, 9);
-        let not_found = |error| matches!(error, ProviderError::StateForHashNotFound(GENESIS));
-        assert!(not_found(balance(&block).unwrap_err()));
-        assert!(not_found(
-            block.state_root(HashedPostState::default()).unwrap_err()
-        ));
+        assert!(
+            matches!(balance(&block), Err(ProviderError::StateForHashNotFound(hash)) if hash == genesis.hash_slow())
+        );
+        assert_eq!(
+            block.state_root(HashedPostState::default()).unwrap(),
+            genesis.state_root
+        );
     }
 }

@@ -678,9 +678,19 @@ impl BlockSeals {
             let Some((block, rest)) = writes.split_first() else {
                 return Err(ViewError::Graduate("missing block row"));
             };
-            if block.segment != crate::BLOCKS || rest.iter().any(|row| row.segment == crate::BLOCKS)
+            let (transactions, receipts) = rest.split_at(rest.len() / 2);
+            if block.segment != crate::HEADERS
+                || transactions.len() != receipts.len()
+                || transactions.iter().zip(receipts).any(|(tx, receipt)| {
+                    tx.segment != crate::TRANSACTIONS
+                        || receipt.segment != crate::RECEIPTS
+                        || tx.key.is_none()
+                        || tx.key != receipt.key
+                })
             {
-                return Err(ViewError::Graduate("expected one leading block row"));
+                return Err(ViewError::Graduate(
+                    "expected a header and matching transactions and receipts",
+                ));
             }
             let header = crate::segments::decode_header(&block.row)
                 .map_err(|_| ViewError::Graduate("malformed block header"))?;
@@ -707,11 +717,18 @@ impl BlockSeals {
                 .collect();
             let appended = store.segment_append_many(branch.id(), &batch);
             append = phase.elapsed();
-            if appended?.first() != Some(&height) {
+            let ordinals = appended?;
+            if ordinals.len() != writes.len() || ordinals[0] != height {
                 return Err(ViewError::Graduate("block ordinal does not equal height"));
             }
+            let (tx_ids, receipt_ids) = ordinals[1..].split_at(transactions.len());
+            if tx_ids != receipt_ids {
+                return Err(ViewError::Graduate(
+                    "transaction and receipt ordinals differ",
+                ));
+            }
             let phase = Instant::now();
-            let committed = branch.commit_tagged(block_hash);
+            let committed = branch.commit();
             commit = phase.elapsed();
             let committed = committed?;
             outcome = "committed";
@@ -1014,7 +1031,7 @@ mod tests {
         assert_eq!(
             store
                 .segment_get(
-                    crate::segments::BLOCKS,
+                    crate::segments::HEADERS,
                     SegmentAddress::Key(arkiv_interfaces::store::SegmentKey(hash))
                 )
                 .expect("read"),
@@ -1043,7 +1060,7 @@ mod tests {
                 1,
                 [0xb1; 32],
                 [0; 32],
-                &[a_row(crate::segments::BLOCKS, 0xb1, b"header")],
+                &[a_row(crate::segments::HEADERS, 0xb1, b"header")],
             )
             .expect("adopt");
 
@@ -1052,7 +1069,7 @@ mod tests {
         assert_eq!(
             store
                 .segment_get(
-                    crate::segments::BLOCKS,
+                    crate::segments::HEADERS,
                     arkiv_interfaces::store::SegmentAddress::Ordinal(1)
                 )
                 .expect("read"),
@@ -1085,7 +1102,7 @@ mod tests {
 
         assert_eq!(
             store
-                .segment_rows_of(crate::segments::BLOCKS, commit)
+                .segment_rows_of(crate::segments::HEADERS, commit)
                 .expect("rows")
                 .len(),
             1,
@@ -1093,7 +1110,7 @@ mod tests {
         );
         assert_eq!(
             store
-                .segment_get(crate::segments::BLOCKS, SegmentAddress::Ordinal(2))
+                .segment_get(crate::segments::HEADERS, SegmentAddress::Ordinal(2))
                 .expect("read"),
             None,
             "the loser appended nothing",
@@ -1199,7 +1216,7 @@ mod tests {
     fn adoption_rejects_gaps_and_mismatched_rows_before_publication() {
         let (store, seals) = adoptable();
         let head = store.head();
-        for case in 0..7 {
+        for case in 0..9 {
             let height = if case == 0 { 2 } else { 1 };
             let branch = OwnedBranch::begin(&store).unwrap();
             let sealed = seals
@@ -1217,11 +1234,16 @@ mod tests {
                     hash[0] ^= 1;
                     rows[0].key = Some(arkiv_interfaces::store::SegmentKey(hash));
                 }
+                7 => rows.push(a_row(crate::TRANSACTIONS, 1, b"tx")),
+                8 => {
+                    rows.push(a_row(crate::TRANSACTIONS, 1, b"tx"));
+                    rows.push(a_row(crate::RECEIPTS, 2, b"receipt"));
+                }
                 _ => {}
             }
             assert!(seals.adopt(&store, height, hash, root, &rows).is_err());
             assert_eq!(store.head(), head);
-            assert!(store.commit_by_tag(hash).unwrap().is_none());
+            assert!(seals.commits().by_hash(&store, hash).unwrap().is_none());
         }
         let branch = OwnedBranch::begin(&store).unwrap();
         let sealed = seals
@@ -1239,9 +1261,7 @@ mod tests {
     #[test]
     fn unexpected_append_ordinal_discards_the_branch() {
         let store = crate::testkit::memory_golemdb();
-        store
-            .commit_tagged(store.begin(None).unwrap(), [0; 32])
-            .unwrap();
+        store.commit(store.begin(None).unwrap()).unwrap();
         let seals = BlockSeals::default();
         let branch = OwnedBranch::begin(&store).unwrap();
         let sealed = seals
@@ -1257,12 +1277,38 @@ mod tests {
         assert!(
             store
                 .segment_get(
-                    crate::BLOCKS,
+                    crate::HEADERS,
                     arkiv_interfaces::store::SegmentAddress::Ordinal(0)
                 )
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn mismatched_transaction_and_receipt_ordinals_discard_the_branch() {
+        let (store, seals) = adoptable();
+        let branch = OwnedBranch::begin(&store).unwrap();
+        let id = branch.id();
+        let sealed = seals
+            .seal(ExecutionKey::new(1, vec![]), branch, None)
+            .unwrap();
+        // Simulate an extra transaction already staged without its receipt.
+        let extra = a_row(crate::TRANSACTIONS, 1, b"extra");
+        store
+            .segment_append(id, extra.segment, extra.key, extra.row)
+            .unwrap();
+        let (hash, mut rows) = empty_block(1, sealed.state_root);
+        rows.push(a_row(crate::TRANSACTIONS, 2, b"tx"));
+        rows.push(a_row(crate::RECEIPTS, 2, b"receipt"));
+        assert!(matches!(
+            seals.adopt(&store, 1, hash, sealed.state_root, &rows),
+            Err(ViewError::Graduate(
+                "transaction and receipt ordinals differ"
+            ))
+        ));
+        assert_eq!(store.head(), CommitId(1));
+        assert_eq!(seals.commits().by_hash(&store, hash), Ok(None));
     }
 
     /// Across several blocks, the `transactions` and `receipts` ordinals stay
@@ -1342,6 +1388,13 @@ mod tests {
                 .expect("adopt")
                 .expect("a candidate was sealed at this height");
             assert_eq!(seals.commits().head_header(&store).unwrap(), header);
+            let start = mined.len() as u64;
+            for segment in [TRANSACTIONS, RECEIPTS] {
+                assert_eq!(
+                    store.segment_range_of(segment, sealed.commit_nr),
+                    Ok(start..start + transactions.len() as u64)
+                );
+            }
             mined.extend(transactions.iter().map(|tx| *tx.hash()));
         }
 
@@ -1349,6 +1402,10 @@ mod tests {
         for (ordinal, hash) in mined.iter().enumerate() {
             let ordinal = ordinal as u64;
             for segment in [TRANSACTIONS, RECEIPTS] {
+                assert_eq!(
+                    store.segment_ordinal_of(segment, SegmentKey(hash.0)),
+                    Ok(Some(ordinal))
+                );
                 let by_ordinal = store
                     .segment_get(segment, SegmentAddress::Ordinal(ordinal))
                     .expect("read by ordinal");

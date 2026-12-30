@@ -5,11 +5,8 @@
 //! constant. Once another branch commits, an older branch is dead: the adapter
 //! reports it and never retries or rebases it. A record reads at any commit
 //! in the history window, but queries and counts run at the head only.
-//! Segments, the append-only rows of blocks, transactions and receipts, are
-//! GolemDB immutable data; so are commit tags, in a segment of the adapter's
-//! own, `commit_tags`. Their rows last as long as their commit's history: a
-//! store that prunes drops them with it. A row's ordinal by its key, and a
-//! commit's range of ordinals, are not implemented yet.
+//! Immutable segments use GolemDB's ordinal and key indexes. Each segment
+//! follows the state history window unless configured with its own retention.
 //!
 //! A commit is durable once it returns; a branch not yet committed is lost
 //! when the store closes or the process dies. Dropping the last clone closes
@@ -22,7 +19,6 @@
 
 mod convert;
 mod reader_slots;
-mod tags;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -39,7 +35,7 @@ use golemdb_storage_mdbx::MdbxStore;
 
 pub use golemdb_api::{
     CellLimits, Genesis, HashAlgorithm, HostMeteringSchema, OpenError, PricingConfig,
-    PruningConfig, RecordLimits,
+    PruningConfig, RecordLimits, SegmentRetention,
 };
 
 use convert::{
@@ -48,7 +44,6 @@ use convert::{
     immutable_data_row, metered_result, query_op, record_key, segment_row, store_error,
 };
 use reader_slots::{MDBX_READER_SLOTS, ReaderSlots};
-use tags::TagRow;
 
 /// Fixed when the database is created; reopening with anything else fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,12 +79,15 @@ impl GolemDbConfig {
     }
 
     /// [`genesis`](Self::genesis) with the host's segments, as LZ4-compressed
-    /// byte columns, and the adapter's own.
+    /// byte columns.
     fn full_genesis(&self) -> Result<Genesis, OpenError> {
         if self.genesis.immutable_data.is_some() {
             return Err(OpenError::InvalidConfig(
                 "the genesis sets `immutable_data`, but the node declares its own segments".into(),
             ));
+        }
+        if self.segments.is_empty() {
+            return Ok(self.genesis.clone());
         }
         let segments = self
             .segments
@@ -101,7 +99,6 @@ impl GolemDbConfig {
                     .collect(),
                 compression: golemdb::ImmutableDataCompression::Lz4,
             })
-            .chain([tags::segment()])
             .collect();
         let mut genesis = self.genesis.clone();
         genesis.immutable_data = Some(golemdb::ImmutableDataConfig {
@@ -129,9 +126,8 @@ impl core::fmt::Debug for GolemDbStore {
 impl GolemDbStore {
     /// Open `directory`, creating it with `config` if it is new. Only one
     /// process may open a directory. `pruning` is how many past commits to
-    /// keep, `None` all; it may change between opens. It covers segment rows
-    /// and commit tags as well as state: GolemDB keeps them as long as their
-    /// commit's history.
+    /// keep by default. Per-segment overrides may keep rows longer.
+    /// Opening with `None` keeps all remaining history.
     ///
     /// A read that finds every MDBX reader slot held waits for one.
     pub fn open(
@@ -175,74 +171,6 @@ impl GolemDbStore {
         })
     }
 
-    /// Seal `branch`, stage its commit's `commit_tags` row and commit. If the
-    /// commit fails, the row comes off again, so a retry stages only one.
-    fn commit_with_tag(
-        &self,
-        branch: BranchId,
-        tag: Option<[u8; 32]>,
-    ) -> Result<CommitId, StoreError> {
-        let branch = branch_id(branch);
-        let sealed = self.database.seal(branch).map_err(store_error)?;
-        let row = TagRow {
-            commit: sealed.commit_id.get(),
-            tag,
-            state_root: sealed.state_root,
-        };
-        let ordinal = self
-            .database
-            .immutable_data_append(
-                branch,
-                tags::SEGMENT,
-                tag.map(|tag| immutable_data_key(SegmentKey(tag))),
-                row.to_row(),
-            )
-            .map_err(store_error)?;
-        self.database
-            .commit(branch)
-            .map(commit_id)
-            .map_err(|error| {
-                // A losing branch is gone already, so this may fail; that is fine.
-                let _ = self
-                    .database
-                    .immutable_data_truncate(branch, tags::SEGMENT, ordinal);
-                store_error(error)
-            })
-    }
-
-    /// The `commit_tags` row of `commit`: exactly one once it is committed,
-    /// none for the empty genesis or a commit yet to come.
-    fn tag_row(&self, commit: CommitId) -> Result<Option<TagRow>, StoreError> {
-        let rows = self.rows_of(
-            tags::SEGMENT,
-            commit,
-            &golemdb::ImmutableDataReadOptions::all(),
-        )?;
-        match rows.as_deref() {
-            None | Some([]) => Ok(None),
-            Some([row]) => TagRow::from_row(row).map(Some),
-            Some(_) => Err(StoreError::Internal),
-        }
-    }
-
-    /// The rows `commit` appended to `segment`, or `None` for a commit yet to
-    /// come.
-    fn rows_of(
-        &self,
-        segment: &str,
-        commit: CommitId,
-        options: &golemdb::ImmutableDataReadOptions,
-    ) -> Result<Option<Vec<golemdb::ImmutableDataRow>>, StoreError> {
-        match self
-            .database
-            .immutable_data_rows_of(segment, golemdb_commit(commit), options)
-        {
-            Ok(rows) => Ok(Some(rows)),
-            Err(ApiError::CommitUnavailable { .. }) => Ok(None),
-            Err(error) => Err(store_error(error)),
-        }
-    }
-
     /// Arkiv appends only after seal; GolemDB itself would take the row
     /// sooner.
     fn ensure_sealed(&self, branch: BranchId) -> Result<(), StoreError> {
@@ -257,8 +185,6 @@ impl GolemDbStore {
         }
     }
 
-    /// `commit_tags` is the adapter's own: a host row there would break its
-    /// one row per commit.
     fn append(
         &self,
         branch: BranchId,
@@ -266,9 +192,6 @@ impl GolemDbStore {
         key: Option<SegmentKey>,
         row: &SegmentRow,
     ) -> Result<SegmentOrdinal, StoreError> {
-        if segment == tags::SEGMENT {
-            return Err(StoreError::InvalidArgument);
-        }
         self.database
             .immutable_data_append(
                 branch_id(branch),
@@ -357,7 +280,10 @@ impl Store for GolemDbStore {
     }
 
     fn commit(&self, root: BranchId) -> Result<CommitId, StoreError> {
-        self.commit_with_tag(root, None)
+        self.database
+            .commit(branch_id(root))
+            .map(commit_id)
+            .map_err(store_error)
     }
 
     fn branch_info(&self, branch: BranchId) -> Result<BranchInfo, StoreError> {
@@ -559,43 +485,56 @@ impl Store for GolemDbStore {
         }
     }
 
+    fn segment_ordinal_of(
+        &self,
+        segment: &str,
+        key: SegmentKey,
+    ) -> Result<Option<SegmentOrdinal>, StoreError> {
+        match self
+            .database
+            .immutable_data_ordinal_of(segment, immutable_data_key(key))
+        {
+            Ok(ordinal) => Ok(Some(ordinal)),
+            Err(ApiError::NotFound) => Ok(None),
+            Err(error) => Err(store_error(error)),
+        }
+    }
+
+    fn segment_range_of(
+        &self,
+        segment: &str,
+        commit: CommitId,
+    ) -> Result<core::ops::Range<SegmentOrdinal>, StoreError> {
+        self.database
+            .immutable_data_range_of(segment, golemdb_commit(commit))
+            .map_err(segment_commit_error)
+    }
+
     fn segment_rows_of(
         &self,
         segment: &str,
         commit: CommitId,
     ) -> Result<Vec<SegmentRow>, StoreError> {
         let rows = self
-            .rows_of(segment, commit, &golemdb::ImmutableDataReadOptions::all())?
-            .ok_or(StoreError::NotFound)?;
+            .database
+            .immutable_data_rows_of(
+                segment,
+                golemdb_commit(commit),
+                &golemdb::ImmutableDataReadOptions::all(),
+            )
+            .map_err(segment_commit_error)?;
         Ok(rows.iter().map(segment_row).collect())
     }
 }
 
-/// Tags and roots stay as long as their commit's history, which is the
-/// retention window: a record reads at any commit in it, though queries and
-/// counts run at the head alone. GolemDB keeps no changesets.
+fn segment_commit_error(error: ApiError) -> StoreError {
+    match error {
+        ApiError::CommitUnavailable { .. } => StoreError::NotFound,
+        other => store_error(other),
+    }
+}
+
 impl StoreExt for GolemDbStore {
-    fn commit_tagged(&self, root: BranchId, tag: [u8; 32]) -> Result<CommitId, StoreError> {
-        self.commit_with_tag(root, Some(tag))
-    }
-
-    fn commit_by_tag(&self, tag: [u8; 32]) -> Result<Option<CommitId>, StoreError> {
-        let read = self.database.immutable_data_get(
-            tags::SEGMENT,
-            golemdb::ImmutableDataAddress::Key(immutable_data_key(SegmentKey(tag))),
-            &tags::commit_only(),
-        );
-        match read {
-            Ok(row) => Ok(Some(CommitId(tags::commit(&row)?))),
-            Err(ApiError::NotFound) => Ok(None),
-            Err(error) => Err(store_error(error)),
-        }
-    }
-
-    fn tag_of(&self, commit: CommitId) -> Result<Option<[u8; 32]>, StoreError> {
-        Ok(self.tag_row(commit)?.and_then(|row| row.tag))
-    }
-
     fn changes(&self, _commit: CommitId) -> Result<Vec<RecordChange>, StoreError> {
         Err(StoreError::NotImplemented)
     }
@@ -610,13 +549,6 @@ impl StoreExt for GolemDbStore {
         _budget: Option<Budget>,
     ) -> Result<Metered<Vec<WriteOutcome>>, StoreError> {
         Err(StoreError::NotImplemented)
-    }
-
-    /// The state root `commit` sealed.
-    fn commit_hash(&self, commit: CommitId) -> Result<[u8; 32], StoreError> {
-        self.tag_row(commit)?
-            .map(|row| row.state_root)
-            .ok_or(StoreError::NotFound)
     }
 
     fn get_many(

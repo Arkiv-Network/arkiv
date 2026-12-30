@@ -1088,8 +1088,9 @@ pub trait Store: core::fmt::Debug {
     /// — not `0..0`. The position matters as much as the count: a block with
     /// no transactions has to be distinguishable from one whose transactions
     /// start at ordinal zero, and on a quiet chain the empty block is the
-    /// common case. A segment the store has never seen is still `0..0`,
-    /// because it has no length to report.
+    /// common case. A declared segment that has never
+    /// received rows returns `0..0`. A pruned commit returns [`StoreError::Pruned`]
+    /// even if it originally appended nothing.
     ///
     /// Default: [`StoreError::NotImplemented`].
     fn segment_range_of(
@@ -1119,36 +1120,6 @@ pub trait Store: core::fmt::Debug {
 /// Kept separate from [`Store`] so the gap between the spec and what a reth
 /// host requires stays legible — and shrinks visibly as the spec catches up.
 pub trait StoreExt: Store {
-    /// **\[ext R1\]** Commit a root branch, tagging the commit with an opaque
-    /// 32-byte host identifier — for Arkiv, the block hash.
-    ///
-    /// reth addresses state by block hash everywhere (`state_by_block_hash`,
-    /// forkchoice, the engine tree's keying), which a `u64` [`CommitId`]
-    /// cannot express. The store attaches no meaning to the tag; it only has
-    /// to keep it consistent with retention trimming, which is why this lives
-    /// store-side rather than in a host map that could disagree after a crash.
-    ///
-    /// A tag already in use moves to this commit, as a reused segment key
-    /// does.
-    fn commit_tagged(&self, root: BranchId, tag: [u8; 32]) -> Result<CommitId, StoreError>;
-
-    /// **\[ext R1\]** Resolve a tag back to its commit.
-    ///
-    /// A store may keep tags longer than state, as it keeps a commit's segment
-    /// rows. A read at a commit whose state is gone is [`StoreError::Pruned`],
-    /// so a host learns that a block is no longer kept from the read itself.
-    fn commit_by_tag(&self, tag: [u8; 32]) -> Result<Option<CommitId>, StoreError>;
-
-    /// **\[ext R1\]** The tag a commit was committed under, if it had one. Like
-    /// [`commit_by_tag`](Self::commit_by_tag), it may answer for a commit whose
-    /// state is gone.
-    ///
-    /// The inverse of [`commit_by_tag`](Self::commit_by_tag). reth asks the
-    /// other way round too — `block_hash(number)` is a `BlockHashReader`
-    /// method every provider must answer — and a host-side map would be one
-    /// more thing to keep consistent with retention trimming.
-    fn tag_of(&self, commit: CommitId) -> Result<Option<[u8; 32]>, StoreError>;
-
     /// **\[ext R2\]** What one commit changed, as `(key, before, after)`.
     ///
     /// Three consumers: reth's `ChangeSetReader` / `StorageChangeSetReader`,
@@ -1169,13 +1140,6 @@ pub trait StoreExt: Store {
         ops: Vec<WriteOp>,
         budget: Option<Budget>,
     ) -> Result<Metered<Vec<WriteOutcome>>, StoreError>;
-
-    /// **\[ext R4\]** A committed digest, after the branch handle is gone.
-    ///
-    /// [`Store::branch_digest`] takes a branch, and `commit` consumes it — so
-    /// there is otherwise no way to ask what commit `c` hashed to. Needed to
-    /// validate a peer's block and to re-derive a historical root.
-    fn commit_hash(&self, commit: CommitId) -> Result<[u8; 32], StoreError>;
 
     /// **\[ext\]** Batched point read. reth's prewarm and parallel-execution
     /// paths issue many point reads per block; this is the cheapest
@@ -1346,18 +1310,6 @@ impl<T: Store + ?Sized> Store for alloc::sync::Arc<T> {
 }
 
 impl<T: StoreExt + ?Sized> StoreExt for alloc::sync::Arc<T> {
-    fn commit_tagged(&self, root: BranchId, tag: [u8; 32]) -> Result<CommitId, StoreError> {
-        (**self).commit_tagged(root, tag)
-    }
-
-    fn commit_by_tag(&self, tag: [u8; 32]) -> Result<Option<CommitId>, StoreError> {
-        (**self).commit_by_tag(tag)
-    }
-
-    fn tag_of(&self, commit: CommitId) -> Result<Option<[u8; 32]>, StoreError> {
-        (**self).tag_of(commit)
-    }
-
     fn changes(&self, commit: CommitId) -> Result<Vec<RecordChange>, StoreError> {
         (**self).changes(commit)
     }
@@ -1369,10 +1321,6 @@ impl<T: StoreExt + ?Sized> StoreExt for alloc::sync::Arc<T> {
         budget: Option<Budget>,
     ) -> Result<Metered<Vec<WriteOutcome>>, StoreError> {
         (**self).apply(branch, ops, budget)
-    }
-
-    fn commit_hash(&self, commit: CommitId) -> Result<[u8; 32], StoreError> {
-        (**self).commit_hash(commit)
     }
 
     fn get_many(

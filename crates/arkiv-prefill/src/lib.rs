@@ -73,8 +73,8 @@
 //!
 //! # Archive hash
 //!
-//! An archive's hash tags its commit, so a resumed prefill can tell which
-//! archives are done and catch a changed or reordered archive list. It is the
+//! Each archive commit appends its hash to `prefill_archives`. A resumed
+//! prefill verifies the last completed archive against that digest. It is the
 //! keccak256 of, in order:
 //!
 //! 1. the index file's length as a big-endian `u64`, then its bytes;

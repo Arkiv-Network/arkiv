@@ -7,7 +7,7 @@
 //! payload prewarming, a build reth aborts or cancels. Owning the branch makes
 //! dropping it the release.
 
-use arkiv_interfaces::store::{BranchId, CommitId, SealedCommit, Store, StoreError, StoreExt};
+use arkiv_interfaces::store::{BranchId, CommitId, SealedCommit, Store, StoreError};
 
 use crate::host::HostStore;
 
@@ -45,10 +45,10 @@ impl OwnedBranch {
         self.store.seal(self.id())
     }
 
-    /// Commit the branch as the new head, tagged `tag`. On failure the branch
+    /// Commit the branch as the new head. On failure the branch
     /// is still owned, so it is discarded on the way out.
-    pub fn commit_tagged(mut self, tag: [u8; 32]) -> Result<CommitId, StoreError> {
-        let commit = self.store.commit_tagged(self.id(), tag)?;
+    pub fn commit(mut self) -> Result<CommitId, StoreError> {
+        let commit = self.store.commit(self.id())?;
         self.id = None;
         Ok(commit)
     }
@@ -69,11 +69,7 @@ mod tests {
     use super::*;
 
     fn store() -> HostStore {
-        let store = crate::testkit::memory_golemdb();
-        store
-            .commit_tagged(store.begin(None).expect("begin"), [0; 32])
-            .expect("tag genesis");
-        store
+        crate::testkit::memory_golemdb()
     }
 
     #[test]
@@ -97,8 +93,7 @@ mod tests {
     fn committing_consumes_the_branch() {
         let store = store();
         let branch = OwnedBranch::begin(&store).expect("begin");
-        let commit = branch.commit_tagged([1; 32]).expect("commit");
+        let commit = branch.commit().expect("commit");
         assert_eq!(store.head(), commit);
-        assert_eq!(store.commit_by_tag([1; 32]), Ok(Some(commit)));
     }
 }

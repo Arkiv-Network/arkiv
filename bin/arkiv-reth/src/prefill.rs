@@ -290,7 +290,7 @@ fn replace(path: &Path, text: &str) -> eyre::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arkiv_reth_statemanager::{check_genesis_root, prepare_genesis};
+    use arkiv_reth_statemanager::prepare_genesis;
 
     const ALICE: &str = "0x1111111111111111111111111111111111111111";
 
@@ -363,7 +363,7 @@ mod tests {
 
     /// Prefill, finalize, and the node accepts the store under the genesis
     /// file the finalize wrote: block 0's hash, as the node computes it from
-    /// that file, tags the store's block 0, whose root the file carries.
+    /// that file, identifies the store's block 0, whose root the file carries.
     #[test]
     fn prefill_then_finalize_gives_a_store_the_node_starts_on() {
         let setup = Setup::new();
@@ -403,7 +403,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(commits.commit(0), Some(store.head()));
-        check_genesis_root(&store, block_zero, root.0).unwrap();
+        assert_eq!(
+            commits.genesis_header(&store).unwrap().hash_slow().0,
+            block_zero
+        );
     }
 
     /// Run again after it finished, the prefill writes nothing more; finalized,

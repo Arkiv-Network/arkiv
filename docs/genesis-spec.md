@@ -91,37 +91,47 @@ Unconfigured stores fail pricing inspection; test fixtures must supply values.
 
 ### History retention
 
-`config.arkiv.golemdb.min_retention` is the fewest past blocks every node of
-the chain keeps; both shipped files set 256. A node keeps every block unless
-`ARKIV_STORE_HISTORY` names a window, and it refuses a window below this
-minimum. The window covers blocks, transactions and receipts as well as state:
-GolemDB keeps them as long as their commit's history, so a node serves no block
-older than its window. GolemDB commits the value at genesis, so changing it
-changes the genesis hash.
+`config.arkiv.golemdb.min_retention` is the minimum number of past blocks
+a node keeps in addition to the head. Both shipped genesis files set it to
+256. Changing this chain setting changes the genesis hash.
+
+`ARKIV_STORE_HISTORY` defaults to `archive`. A numeric value sets the window
+for state, transactions and receipts. The node refuses a window below the
+chain minimum. Widening a window cannot restore pruned rows.
 
 ### Current block layout
 
-GolemDB commit 0 holds the store settings. Arkiv starts at block 0 and
-publishes one row per block in `blocks`. The row contains the RLP header
-and ordered transaction hashes. Its key is the block hash and its ordinal
-is the block number. Genesis and other empty blocks have an empty list
-and add no transaction or receipt rows.
+GolemDB commit 0 holds the store settings. After initialization Arkiv
+publishes one canonical block per commit.
+
+| Segment | Row | Ordinal | Retention |
+| --- | --- | --- | --- |
+| `headers` | RLP header keyed by block hash | Block number | All |
+| `transactions` | Signed transaction, sender and containing block hash keyed by transaction hash | Global transaction number | History window |
+| `receipts` | Receipt keyed by transaction hash | Same as its transaction | History window |
+| `prefill_archives` | Digest of one completed archive | Archive position from zero | All |
 
 | Chain | Commit for block 0 | Commit for block H |
 | --- | --- | --- |
 | Ordinary | 1, with the allocation | `1 + H` |
 | Prefilled from N archives | `N + 2`, at finalization | `N + 2 + H` |
 
-The node seals the state before appending the block row and commit tag.
-Both live outside the state root. At adoption the node checks the sealed
-commit and the returned block ordinal before publishing the branch.
-Pruning leaves retained rows at their original ordinals.
+The node seals state before appending the header. Before publishing, it
+checks the seal, header hash, state root, height, commit number and returned
+ordinals. The segment schema contributes to the genesis identity. Appending
+rows leaves the sealed root unchanged.
 
-**Store compatibility.** Startup checks the genesis tag, root and keyed
-row at ordinal 0. A store created without a genesis row needs a fresh
-sync or a new prefill. There is no in-place migration. Startup still
-requires retained genesis data, so keep full history if the node must
-restart after genesis would leave the window.
+The transactions of a block are its commit's rows in append order. The
+half-open ordinal range gives the first transaction number and count. An
+empty block after five transactions has range `5..5`. A request for an
+expired body returns a pruning error, even if the block was empty. Its
+header and state root remain readable by number and hash.
+
+**Store compatibility.** Startup verifies that the chain's genesis header
+is at ordinal 0, indexed by its hash and published in the expected commit.
+The old `blocks` and `commit_tags` schema has a different genesis identity.
+Start a fresh network with new data directories and regenerate any prefilled
+genesis files and block-zero snapshots together. There is no in-place migration.
 
 ## 3. Target file format (partly planned)
 
@@ -188,9 +198,8 @@ Values are placeholders.
   refuses values outside the set it supports (G3) rather than substituting its
   own. Changing either on a live chain is a hard fork with an activation height.
 - **Segments come from the node, not the file.** `#shardSpan` and
-  `#immutableDataSegments` are fixed by the code that writes the segments (the
-  node already appends its own `commit_tags` segment). The node adds them to
-  `#params`; the file cannot set them.
+  `#immutableDataSegments` are fixed by the node. It uses the same segment
+  declarations for genesis calculation, prefill and startup.
 - **Fixed user-record order.** User record IDs follow creation order, and the
   state trie is keyed by record ID, so order determines the root. The node passes
   `arkiv_state` (when implemented), then accounts by ascending address. Nothing iterates a
@@ -199,9 +208,8 @@ Values are placeholders.
   `arkiv_state` have keys Arkiv chooses.
 - **Header commits to the store.** The genesis header's `stateRoot` is GolemDB's
   global root, `Hash(0x06 ‖ StateRoot ‖ IndexRoot)`, after the genesis branch is
-  sealed. The genesis hash is computed from that header, and only then is the
-  commit tagged with it (tags live in a segment, outside the root, so there is
-  no cycle).
+  sealed. The node hashes the resulting header and appends it with that
+  key before publishing the branch.
 - **Planned single genesis commit.** In the target layout GolemDB applies the settings and
   the user records together as commit 0, so a store is either empty or fully
   initialized; there is no state with engine records but no accounts.
@@ -244,7 +252,7 @@ A prefilled chain's block 0 holds entities from archive files, written into Gole
     "chainId": 424242,
     "arkiv": {
       "golemdb": { "…": "…" },
-      "prefilledBlockZeroStateRoot": "0xd700bb5e793997aa20a009ec5924ddd02ad769da92b481ee4e02c08edc4d484c"
+      "prefilledBlockZeroStateRoot": "0xd8bbed3b0361fd84df89c44b3f7fc94b7d25492a152e25bf69fe2ab63d411f90"
     }
   }
 }
@@ -252,7 +260,7 @@ A prefilled chain's block 0 holds entities from archive files, written into Gole
 
 **What it is.** GolemDB's global root after the prefill: `alloc`, every archive's entities, and the prefill record. It is a 32-byte `0x` hex string. Its presence is also what marks a chain as prefilled.
 
-**Who writes it.** `arkiv-reth prefill --finalize`, once, after every archive is in. It seals the state, builds the header with that root and commits the keyed row and tag together. It then writes the root into the file. Nobody writes it by hand.
+**Who writes it.** `arkiv-reth prefill --finalize`, once, after every archive is in. It seals the state, builds the header with that root and commits the keyed header with the sealed state. It then writes the root into the file. Nobody writes it by hand.
 
 **Why a prefilled chain needs it.** Block 0's hash names the chain, and reth, peers and the consensus client need it as soon as they read the genesis file. That hash depends on the header's `stateRoot`. A chain that is not prefilled rebuilds the root in memory from `alloc` on every start (section 4). A prefilled one cannot: its data is in the archives, not the file, and may be hundreds of gigabytes. The file publishes the answer once:
 
@@ -269,8 +277,8 @@ A chain without the field is unchanged.
 
 **How the node checks it.** With the field set, the node uses it as block 0's `stateRoot` instead of rebuilding one, then checks its store at start:
 
-- the store holds a finalized prefill whose block 0 commit is tagged with this file's block 0 hash and whose root matches the field
-- the header at `blocks` ordinal 0 matches the header under the genesis hash and the chain spec
+- the finalized prefill published the genesis header at commit `N + 2` for `N` archives and its root matches the field
+- the header at `headers` ordinal 0 matches the header under the genesis hash and the chain spec
 - the file still hashes to the hash the prefill recorded when it started. The hash is keccak256 of the file's contents in a fixed form (parsed, keys sorted, no whitespace) with this field left out, so re-indenting changes nothing, while editing any value (an `alloc` balance, say) is refused. Without this check such an edit would go unnoticed, because block 0's hash comes from the field, not from `alloc`.
 
 Every other store is refused with what to do; the [runbook](prefill-runbook.md#when-the-node-refuses-to-start) lists the messages. Changing the field, or adding it to a chain that has started, makes another chain.

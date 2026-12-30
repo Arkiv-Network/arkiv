@@ -1,28 +1,11 @@
 //! Reading Ethereum accounts out of the GolemDB store.
 //!
-//! This is the read half of moving balances and nonces off reth (#145). Today
-//! [`HostStateView`](crate::HostStateView) keeps those two lanes in reth's
-//! account trie because reth's state provider is what answers `eth_getBalance`
-//! and what the txpool checks. This type is what will answer those instead.
-//!
-//! **Nothing is wired to it yet.** It is implemented and tested against the
-//! store on its own, so the cutover is one change of caller rather than a new
-//! implementation and a cutover at once.
-//!
-//! # What it does not do
-//!
-//! Only the account-shaped reads: balance, nonce, code, contract storage.
-//! Block hashes stay with reth's own provider — headers are reth's and are not
-//! part of this move — so a composed `StateProvider` delegates
-//! `BlockHashReader` rather than asking the store, which has no block-number to
-//! block-hash mapping on the seam anyway.
-//!
-//! Nothing here touches the trie-shaped traits (`StateRootProvider` and
-//! friends). Those follow the header carrying GolemDB's own `state_root`.
+//! Reads balances and nonces at an exact commit. The provider obtains block
+//! hashes and state roots from the corresponding immutable headers.
 
 use alloy_primitives::{Address, B256, U256};
 use arkiv_golemdb_state::accounts::{CELL_BALANCE, CELL_NONCE, record_key};
-use arkiv_interfaces::store::{CommitId, ReadTarget, Record, Store, StoreError, StoreExt};
+use arkiv_interfaces::store::{CommitId, ReadTarget, Record, Store, StoreError};
 
 /// An Ethereum account as the store holds it.
 ///
@@ -75,7 +58,7 @@ pub struct GolemAccounts<S> {
     at: CommitId,
 }
 
-impl<S: Store + StoreExt> GolemAccounts<S> {
+impl<S: Store> GolemAccounts<S> {
     /// Read accounts as of `at`.
     pub const fn new(store: S, at: CommitId) -> Self {
         Self { store, at }
@@ -84,14 +67,6 @@ impl<S: Store + StoreExt> GolemAccounts<S> {
     /// The commit these reads are against.
     pub const fn at(&self) -> CommitId {
         self.at
-    }
-
-    /// The content digest the store committed at [`at`](Self::at).
-    ///
-    /// Arkiv's state root: the fingerprint a commit reached, which is what
-    /// goes in the block header in place of a Merkle root.
-    pub fn commit_hash(&self) -> Result<[u8; 32], AccountReadError> {
-        Ok(self.store.commit_hash(self.at)?)
     }
 
     fn record(&self, address: Address) -> Result<Option<Record>, AccountReadError> {

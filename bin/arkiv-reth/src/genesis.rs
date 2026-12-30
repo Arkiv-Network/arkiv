@@ -115,7 +115,7 @@ mod tests {
             Some(commits.genesis())
         );
         assert_eq!(
-            store.commit_hash(commits.genesis()).unwrap(),
+            commits.genesis_header(&store).unwrap().state_root.0,
             node.genesis_header().state_root.0
         );
     }

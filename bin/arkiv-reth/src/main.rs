@@ -176,9 +176,8 @@ fn golemdb_config(spec: &ArkivChainSpec) -> eyre::Result<arkiv_golemdb::GolemDbC
     })
 }
 
-/// How much history GolemDB keeps, as `ARKIV_STORE_HISTORY` names it. It
-/// covers blocks, transactions and receipts as well as state: GolemDB keeps
-/// them as long as their commit's history, and a node serves no block older.
+/// The state, transaction and receipt window. Headers and prefill digests
+/// remain available regardless of the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum History {
     /// That many past blocks besides the head.
@@ -206,7 +205,15 @@ impl History {
     /// GolemDB's pruning for this history; `None` keeps every commit.
     fn pruning_config(self) -> Option<arkiv_golemdb::PruningConfig> {
         match self {
-            Self::Blocks(window) => Some(arkiv_golemdb::PruningConfig::new(window)),
+            Self::Blocks(window) => {
+                use arkiv_golemdb::{PruningConfig, SegmentRetention};
+                use arkiv_reth_statemanager::segments::{HEADERS, PREFILL_ARCHIVES};
+                Some(
+                    PruningConfig::new(window)
+                        .with_segment_retention(HEADERS, SegmentRetention::All)
+                        .with_segment_retention(PREFILL_ARCHIVES, SegmentRetention::All),
+                )
+            }
             Self::Archive => None,
         }
     }
@@ -539,6 +546,19 @@ mod tests {
                 "{wrong}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn only_state_transactions_and_receipts_follow_the_history_window() {
+        use arkiv_golemdb::SegmentRetention::{All, Window};
+        use arkiv_reth_statemanager::segments::{
+            HEADERS, PREFILL_ARCHIVES, RECEIPTS, TRANSACTIONS,
+        };
+        let config = History::Blocks(1).pruning_config().unwrap();
+        assert_eq!(config.segment_retention(HEADERS), All);
+        assert_eq!(config.segment_retention(PREFILL_ARCHIVES), All);
+        assert_eq!(config.segment_retention(TRANSACTIONS), Window(1));
+        assert_eq!(config.segment_retention(RECEIPTS), Window(1));
     }
 
     /// A window below the genesis minimum is refused, naming the setting;

@@ -6,8 +6,8 @@
 //! otherwise every funded account starts at zero and the first transaction is
 //! rejected for insufficient funds.
 //!
-//! Genesis is the first row in the blocks segment, including on a prefilled
-//! chain where several state-only commits precede it.
+//! Genesis is the first row in the headers segment, including on a prefilled
+//! chain where several prefill commits precede it.
 
 use std::collections::BTreeMap;
 
@@ -91,22 +91,37 @@ impl BlockCommits {
         commit.0.checked_sub(self.genesis.0)
     }
 
-    /// A keyed lookup proves the block was adopted. In particular a pending
-    /// block must never resolve to the previous block's state.
+    /// Adoption verifies the header key and ordinal before publication.
+    /// The key index therefore supplies the height without reading the RLP.
+    /// A pending block has no entry and must never resolve to its parent.
     pub fn by_hash(
         self,
         store: &HostStore,
         hash: [u8; 32],
     ) -> Result<Option<CommitId>, StoreError> {
-        let row = match store.segment_get(segments::BLOCKS, SegmentAddress::Key(SegmentKey(hash))) {
-            Ok(Some(row)) => row,
-            Ok(None) | Err(StoreError::Pruned) => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(height) = store.segment_ordinal_of(segments::HEADERS, SegmentKey(hash))? else {
+            return Ok(None);
         };
-        let header = segments::decode_header(&row).map_err(|_| StoreError::Internal)?;
-        self.commit(header.number)
-            .map(Some)
-            .ok_or(StoreError::Internal)
+        self.commit(height).map(Some).ok_or(StoreError::Internal)
+    }
+
+    /// Validate both indexes and the publishing commit, even if the genesis
+    /// state itself has already been pruned.
+    pub fn genesis_header(self, store: &HostStore) -> eyre::Result<Header> {
+        let header = first_header(store)?.ok_or_else(|| eyre::eyre!("missing block 0"))?;
+        let key = SegmentKey(header.hash_slow().0);
+        let ordinal = store
+            .segment_ordinal_of(segments::HEADERS, key)
+            .map_err(|e| eyre::eyre!("look up genesis hash: {e:?}"))?;
+        let range = store
+            .segment_range_of(segments::HEADERS, self.genesis)
+            .map_err(|e| eyre::eyre!("read genesis range: {e:?}"))?;
+        eyre::ensure!(
+            ordinal == Some(0) && range == (0..1),
+            "incompatible Arkiv store: expected block 0 at ordinal 0 in commit {}",
+            self.genesis.0
+        );
+        Ok(header)
     }
 
     /// The durable head always has a retained row, even with a zero window.
@@ -116,7 +131,7 @@ impl BlockCommits {
             .height(head)
             .ok_or_else(|| eyre::eyre!("head {head:?} precedes genesis"))?;
         let row = store
-            .segment_get(segments::BLOCKS, SegmentAddress::Ordinal(height))
+            .segment_get(segments::HEADERS, SegmentAddress::Ordinal(height))
             .map_err(|e| eyre::eyre!("read head block {height}: {e:?}"))?
             .ok_or_else(|| eyre::eyre!("missing block {height} at durable head {head:?}"))?;
         let header =
@@ -156,14 +171,14 @@ impl BlockCommits {
             .store()
             .segment_append(
                 branch.id(),
-                segments::BLOCKS,
+                segments::HEADERS,
                 Some(SegmentKey(hash.0)),
-                segments::encode_block(&header, &[]),
+                segments::encode_header(&header),
             )
             .map_err(|e| eyre::eyre!("append block 0: {e:?}"))?;
         eyre::ensure!(ordinal == 0, "expected genesis at ordinal 0, got {ordinal}");
         let commit = branch
-            .commit_tagged(hash.0)
+            .commit()
             .map_err(|e| eyre::eyre!("commit block 0: {e:?}"))?;
         Ok(GenesisCommit {
             commit,
@@ -250,15 +265,6 @@ pub fn prepare_genesis(
     eyre::ensure!(header.number == 0, "Arkiv requires genesis at block 0");
     let block_zero = header.hash_slow();
     let genesis_hash = block_zero.0;
-    // A pruned tag cannot identify the chain. Report that limitation
-    // explicitly instead of diagnosing a foreign or damaged store.
-    let first = match store.segment_get(segments::BLOCKS, SegmentAddress::Ordinal(0)) {
-        Ok(row) => row,
-        Err(StoreError::Pruned) => {
-            eyre::bail!("the genesis row was pruned. Startup requires a store that retains block 0")
-        }
-        Err(e) => eyre::bail!("read genesis row: {e:?}"),
-    };
     let commits = match classify(store, genesis_hash)? {
         StoreState::GolemDbInitialized => match prefill {
             None => {
@@ -334,50 +340,23 @@ pub fn prepare_genesis(
              block {block_zero}. Use a new store, such as a new GolemDB directory"
         ),
     };
-    let genesis = check_genesis_root(store, genesis_hash, header.state_root.0)?;
-    let keyed = store
-        .segment_get(
-            segments::BLOCKS,
-            SegmentAddress::Key(SegmentKey(genesis_hash)),
-        )
-        .map_err(|e| eyre::eyre!("read genesis by hash: {e:?}"))?;
-    let expected = segments::encode_block(header, &[]);
     eyre::ensure!(
-        genesis == commits.genesis
-            && first.as_ref() == Some(&expected)
-            && keyed.as_ref() == Some(&expected),
-        "incompatible Arkiv store: expected block 0 at ordinal 0 in commit {}. Use a fresh store",
-        commits.genesis.0
+        commits.genesis_header(store)? == *header,
+        "the stored genesis header differs from the chain spec"
     );
     Ok(commits)
 }
 
-/// Check that `store`'s genesis commit, the one tagged `genesis_hash`, has
-/// `state_root`, the root block 0's header carries.
-pub fn check_genesis_root(
-    store: &HostStore,
-    genesis_hash: [u8; 32],
-    state_root: [u8; 32],
-) -> eyre::Result<CommitId> {
-    let read = |e| eyre::eyre!("read the Arkiv store's genesis: {e:?}");
-    let commit = store
-        .commit_by_tag(genesis_hash)
-        .map_err(read)?
-        .ok_or_else(|| {
-            eyre::eyre!(
-                "the Arkiv store has no genesis commit for block {}",
-                B256::from(genesis_hash)
-            )
-        })?;
-    let root = store.commit_hash(commit).map_err(read)?;
-    eyre::ensure!(
-        root == state_root,
-        "the Arkiv store's genesis has state root {}, but block 0's header has {}: the store \
-         does not hold this genesis",
-        B256::from(root),
-        B256::from(state_root)
-    );
-    Ok(commit)
+fn first_header(store: &HostStore) -> eyre::Result<Option<Header>> {
+    let Some(row) = store
+        .segment_get(segments::HEADERS, SegmentAddress::Ordinal(0))
+        .map_err(|e| eyre::eyre!("read genesis header: {e:?}"))?
+    else {
+        return Ok(None);
+    };
+    let header = segments::decode_header(&row)?;
+    eyre::ensure!(header.number == 0, "expected genesis at header ordinal 0");
+    Ok(Some(header))
 }
 
 /// What a store holds, as far as starting this chain on it goes.
@@ -398,9 +377,9 @@ pub enum StoreState {
     ArkivPrefilling { done: u64, total: u64 },
     /// A prefill has committed every archive, but block 0 is not finalized.
     ArkivPrefillDone,
-    /// A commit is tagged with this chain's block 0.
+    /// Header 0 matches this chain's genesis.
     ArkivInitialized,
-    /// A finished prefill whose block 0 commit is tagged with another hash
+    /// A finished prefill whose block 0 has another hash
     /// than this chain's. Either the node was started with a genesis file other
     /// than the one the prefill finalized, or the store belongs to another
     /// prefilled chain.
@@ -419,26 +398,26 @@ pub enum StoreState {
 ///
 /// Checked top to bottom:
 ///
-/// 1. a commit tagged `genesis_hash` → [`StoreState::ArkivInitialized`];
+/// 1. header 0 hashes to `genesis_hash` → [`StoreState::ArkivInitialized`];
 /// 2. only commit 0 → [`StoreState::GolemDbInitialized`];
 /// 3. no prefill record → [`StoreState::ForeignChain`];
 /// 4. the head at commit `1 + done`, with `done` at most the total →
 ///    [`StoreState::ArkivPrefilling`], or [`StoreState::ArkivPrefillDone`] once
 ///    every archive is in;
-/// 5. every archive in and commit `2 + total` tagged →
+/// 5. every archive in and a different header 0 at commit `2 + total` →
 ///    [`StoreState::ArkivPrefilledOtherBlockZero`];
 /// 6. anything else → [`StoreState::ArkivPrefillInconsistent`].
 ///
-/// The genesis tag is looked up first, so a store that already runs this
+/// The genesis header is looked up first, so a store that already runs this
 /// chain is never held up by its prefill record, which no longer matters once
 /// block 0 exists.
 pub fn classify(store: &HostStore, genesis_hash: [u8; 32]) -> eyre::Result<StoreState> {
     let read =
         |what: &str, e: &dyn core::fmt::Debug| eyre::eyre!("read the Arkiv store's {what}: {e:?}");
-    if store
-        .commit_by_tag(genesis_hash)
-        .map_err(|e| read("genesis", &e))?
-        .is_some()
+    let first = first_header(store)?;
+    if first
+        .as_ref()
+        .is_some_and(|header| header.hash_slow().0 == genesis_hash)
     {
         return Ok(StoreState::ArkivInitialized);
     }
@@ -452,7 +431,7 @@ pub fn classify(store: &HostStore, genesis_hash: [u8; 32]) -> eyre::Result<Store
         return Ok(StoreState::ForeignChain);
     };
     let (done, total) = (counters.commits, counters.total);
-    if done <= total && Some(head.0) == done.checked_add(1) {
+    if first.is_none() && done <= total && Some(head.0) == done.checked_add(1) {
         return Ok(if done < total {
             StoreState::ArkivPrefilling { done, total }
         } else {
@@ -463,10 +442,7 @@ pub fn classify(store: &HostStore, genesis_hash: [u8; 32]) -> eyre::Result<Store
     if done == total
         && let Some(block_zero) = block_zero
         && head >= block_zero
-        && store
-            .tag_of(block_zero)
-            .map_err(|e| read("block 0 commit", &e))?
-            .is_some()
+        && first.is_some()
     {
         return Ok(StoreState::ArkivPrefilledOtherBlockZero);
     }
@@ -521,22 +497,21 @@ mod tests {
         );
     }
 
-    /// Block 0 must carry the genesis commit's root; any other root is
-    /// refused, as is a store without this genesis.
     #[test]
-    fn the_genesis_root_must_be_block_0s() {
+    fn genesis_must_be_in_the_expected_commit() {
         let store = store();
         let header = seed_genesis(&store, alice(5));
-        let hash = header.hash_slow().0;
-        let root = header.state_root.0;
-        check_genesis_root(&store, hash, root).unwrap();
-        let error = check_genesis_root(&store, hash, [1; 32]).unwrap_err();
-        assert!(
-            error.to_string().contains("does not hold this genesis"),
-            "{error}"
+        assert_eq!(
+            BlockCommits::default().genesis_header(&store).unwrap(),
+            header
         );
-        let error = check_genesis_root(&store, [8; 32], root).unwrap_err();
-        assert!(error.to_string().contains("no genesis commit"), "{error}");
+        store.commit(store.begin(None).unwrap()).unwrap();
+        assert!(
+            BlockCommits::after_prefill(0)
+                .unwrap()
+                .genesis_header(&store)
+                .is_err()
+        );
     }
 
     #[test]
@@ -559,7 +534,6 @@ mod tests {
             BlockCommits::default().by_hash(&store, hash).unwrap(),
             Some(store.head())
         );
-        assert_eq!(store.commit_by_tag(hash).unwrap(), Some(store.head()));
     }
 
     /// A restart must not re-apply genesis over live state.
@@ -659,12 +633,27 @@ mod classify_tests {
     use super::*;
     use arkiv_golemdb_state::prefill;
 
-    /// This chain's block 0, and another chain's.
-    const OURS: [u8; 32] = [7; 32];
-    const OTHER: [u8; 32] = [8; 32];
+    fn header(marker: u64) -> Header {
+        Header {
+            timestamp: marker,
+            ..Default::default()
+        }
+    }
+
+    fn append_header(store: &HostStore, branch: BranchId, header: &Header) {
+        store.seal(branch).unwrap();
+        store
+            .segment_append(
+                branch,
+                segments::HEADERS,
+                Some(SegmentKey(header.hash_slow().0)),
+                segments::encode_header(header),
+            )
+            .unwrap();
+    }
 
     /// One commit that writes a fresh account record: what any block does.
-    fn commit_something(store: &HostStore, tag: Option<[u8; 32]>) {
+    fn commit_something(store: &HostStore, header: Option<Header>) {
         let branch = store.begin(None).unwrap();
         let account = [store.head().0 as u8; 20];
         store
@@ -678,11 +667,10 @@ mod classify_tests {
                 None,
             )
             .unwrap();
-        match tag {
-            Some(tag) => store.commit_tagged(branch, tag).map(|_| ()),
-            None => store.commit(branch).map(|_| ()),
+        if let Some(header) = header {
+            append_header(store, branch, &header);
         }
-        .unwrap();
+        store.commit(branch).unwrap();
     }
 
     /// A prefill of `total` archives with `done` of them committed: the alloc
@@ -707,7 +695,7 @@ mod classify_tests {
         let state = |build: &dyn Fn(&HostStore)| {
             let store = crate::testkit::memory_golemdb();
             build(&store);
-            classify(&store, OURS).unwrap()
+            classify(&store, header(7).hash_slow().0).unwrap()
         };
         let cases: [Case; 11] = [
             ("fresh", &|_| {}, StoreState::GolemDbInitialized),
@@ -730,36 +718,60 @@ mod classify_tests {
                 "prefilled, finalized and running",
                 &|s| {
                     prefill(s, 3, 3);
-                    commit_something(s, Some(OURS));
-                    commit_something(s, Some([0xb1; 32]));
+                    commit_something(s, Some(header(7)));
+                    commit_something(
+                        s,
+                        Some(Header {
+                            number: 1,
+                            ..Default::default()
+                        }),
+                    );
                 },
                 StoreState::ArkivInitialized,
             ),
             (
                 "not prefilled, running",
                 &|s| {
-                    commit_something(s, Some(OURS));
-                    commit_something(s, Some([0xb1; 32]));
+                    commit_something(s, Some(header(7)));
+                    commit_something(
+                        s,
+                        Some(Header {
+                            number: 1,
+                            ..Default::default()
+                        }),
+                    );
                 },
                 StoreState::ArkivInitialized,
             ),
             (
                 "another chain",
                 &|s| {
-                    commit_something(s, Some(OTHER));
-                    commit_something(s, Some([0xb1; 32]));
+                    commit_something(s, Some(self::header(8)));
+                    commit_something(
+                        s,
+                        Some(Header {
+                            number: 1,
+                            ..Default::default()
+                        }),
+                    );
                 },
                 StoreState::ForeignChain,
             ),
             (
-                // Block 0 tagged with a hash other than the one asked for: the
+                // Block 0 with a hash other than the one asked for: the
                 // same store, whether it is another prefilled chain's or this
                 // chain's under a genesis file without its prefilled root.
                 "another prefilled chain, running",
                 &|s| {
                     prefill(s, 2, 2);
-                    commit_something(s, Some(OTHER));
-                    commit_something(s, Some([0xb1; 32]));
+                    commit_something(s, Some(self::header(8)));
+                    commit_something(
+                        s,
+                        Some(Header {
+                            number: 1,
+                            ..Default::default()
+                        }),
+                    );
                 },
                 StoreState::ArkivPrefilledOtherBlockZero,
             ),
@@ -822,7 +834,8 @@ mod classify_tests {
                         None,
                     )
                     .unwrap();
-                    s.commit_tagged(branch, OURS).unwrap();
+                    append_header(s, branch, &header(7));
+                    s.commit(branch).unwrap();
                 },
                 StoreState::ArkivInitialized,
             ),
@@ -882,7 +895,7 @@ mod classify_tests {
         // prefilled root is another.
         let finalized_elsewhere = |s: &HostStore| {
             prefill(s, 3, 3);
-            commit_something(s, Some(OTHER));
+            commit_something(s, Some(self::header(8)));
         };
         refused(
             &finalized_elsewhere,
@@ -901,7 +914,7 @@ mod classify_tests {
         // recorded prefill hash tells.
         let finalized = |s: &HostStore| {
             prefill(s, 3, 3);
-            commit_something(s, Some(ours));
+            commit_something(s, Some(header.clone()));
         };
         refused(
             &finalized,
@@ -919,7 +932,7 @@ mod classify_tests {
             "it counts 1 of 3 archives, but the head is commit 3",
         );
         refused(
-            &|s| commit_something(s, Some(OTHER)),
+            &|s| commit_something(s, Some(self::header(8))),
             PLAIN,
             "the Arkiv store holds another chain",
         );
@@ -928,7 +941,7 @@ mod classify_tests {
         // before; a restart then leaves it alone.
         let store = crate::testkit::memory_golemdb();
         let commits = prepare_genesis(&store, &header, PLAIN, alice()).unwrap();
-        assert_eq!(store.commit_by_tag(ours).unwrap(), Some(CommitId(1)));
+        assert_eq!(commits.by_hash(&store, ours).unwrap(), Some(CommitId(1)));
         assert_eq!(commits.head_header(&store).unwrap(), header);
         assert_eq!(
             prepare_genesis(&store, &header, PLAIN, alice()).unwrap(),
@@ -936,15 +949,15 @@ mod classify_tests {
         );
         assert_eq!(store.head(), CommitId(1), "the restart wrote nothing");
 
-        // A legacy store has the right tag and root but no block row.
+        // A legacy store has the right root but no header row.
         refused(
             &|s| {
                 let branch = OwnedBranch::begin(s).unwrap();
                 write_alloc(s, branch.id(), alice()).unwrap();
-                branch.commit_tagged(ours).unwrap();
+                branch.commit().unwrap();
             },
             PLAIN,
-            "incompatible Arkiv store",
+            "the Arkiv store holds another chain",
         );
     }
 
@@ -961,7 +974,7 @@ mod classify_tests {
             assert_eq!(store.head(), CommitId::GENESIS);
             assert_eq!(
                 store
-                    .segment_get(segments::BLOCKS, SegmentAddress::Ordinal(0))
+                    .segment_get(segments::HEADERS, SegmentAddress::Ordinal(0))
                     .unwrap(),
                 None
             );

@@ -1930,10 +1930,10 @@ mod tests {
     /// refused, never priced with defaults.
     #[test]
     fn a_store_without_host_prices_is_refused() {
-        use arkiv_interfaces::store::{Store, StoreExt};
+        use arkiv_interfaces::store::Store;
         let store = memory_golemdb(arkiv_golemdb::PricingConfig::zero(), vec![]);
         let genesis = store.begin(None).unwrap();
-        store.commit_tagged(genesis, [0; 32]).unwrap();
+        store.commit(genesis).unwrap();
         let error = BlockPricing::load(&store, store.head()).unwrap_err();
         assert!(error.contains("host pricing"), "{error}");
     }
@@ -1964,7 +1964,7 @@ mod tests {
             }],
         )
         .unwrap();
-        branch.commit_tagged([0x11; 32]).unwrap();
+        branch.commit().unwrap();
         store
     }
 
@@ -2624,7 +2624,7 @@ mod tests {
         let evm = sealing_evm(&store, &seals);
         // Another block commits while this one executes.
         store
-            .commit_tagged(store.begin(None).expect("begin"), [1; 32])
+            .commit(store.begin(None).expect("begin"))
             .expect("move the head");
 
         evm.finish();
@@ -2653,7 +2653,7 @@ mod tests {
         );
         // Another block commits, so the second execution cannot end its block.
         store
-            .commit_tagged(store.begin(None).expect("begin"), [1; 32])
+            .commit(store.begin(None).expect("begin"))
             .expect("move the head");
 
         failing.finish();

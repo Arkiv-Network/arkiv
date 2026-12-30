@@ -1,6 +1,6 @@
 //! [`ArkivProvider`] combines the durable chain with reth's in-memory state.
 //!
-//! Committed blocks live at their heights in GolemDB's `blocks` segment.
+//! Committed headers live at their heights in GolemDB's `headers` segment.
 //! The block hash is the row key. The inner provider also knows about
 //! pending blocks and canonical blocks that adoption has yet to publish.
 
@@ -15,9 +15,7 @@ use alloy_consensus::{BlockHeader as _, Sealable as _, transaction::TransactionM
 use alloy_eips::{BlockHashOrNumber, BlockId, BlockNumHash, BlockNumberOrTag};
 use alloy_primitives::{Address, B256, BlockHash, BlockNumber, TxHash, TxNumber};
 use alloy_rpc_types_engine::ForkchoiceState;
-use arkiv_interfaces::store::{
-    CommitId, SegmentAddress, SegmentKey, SegmentRow, Store, StoreError,
-};
+use arkiv_interfaces::store::{CommitId, SegmentAddress, SegmentKey, SegmentRow, Store};
 use arkiv_reth_statemanager::{BlockSeals, CommitWaitError, GolemAccounts, HostStore, segments};
 use reth_chain_state::{
     CanonicalInMemoryState, CanonicalStateProvider, ExecutedBlock, ForkChoiceNotifications,
@@ -191,7 +189,7 @@ impl<N: ProviderNodeTypes> RocksDBProviderFactory for ArkivProvider<N> {
 impl<N: ProviderNodeTypes> HeaderProvider for ArkivProvider<N> {
     type Header = HeaderTy<N>;
 
-    /// From the `blocks` segment, falling back to reth for a block the store
+    /// From the `headers` segment, falling back to reth for a block the store
     /// does not have.
     ///
     fn header(&self, block_hash: BlockHash) -> ProviderResult<Option<Self::Header>> {
@@ -310,7 +308,7 @@ fn heights(
 }
 
 impl<N: ProviderNodeTypes> BlockHashReader for ArkivProvider<N> {
-    /// From the `blocks` segment by ordinal, falling back to reth.
+    /// From the `headers` segment by ordinal, falling back to reth.
     ///
     /// The fallback covers in-memory blocks awaiting adoption.
     fn block_hash(&self, number: u64) -> ProviderResult<Option<B256>> {
@@ -378,11 +376,11 @@ impl<N: ProviderNodeTypes> BlockNumReader for ArkivProvider<N> {
         self.inner.earliest_block_number()
     }
 
-    /// From the named `blocks` row — the hash is the row's name, so this is a
-    /// point read. A pending block can still be in reth alone.
+    /// The header index maps a published hash directly to its height.
+    /// A pending block may still be known only to Reth.
     fn block_number(&self, hash: B256) -> ProviderResult<Option<BlockNumber>> {
-        match self.stored_header(hash)? {
-            Some(header) => Ok(Some(header.number())),
+        match self.keyed_ordinal(segments::HEADERS, hash)? {
+            Some(height) => Ok(Some(height)),
             None => self.inner.block_number(hash),
         }
     }
@@ -454,8 +452,8 @@ impl<N: ProviderNodeTypes> BlockReader for ArkivProvider<N> {
         }
     }
 
-    /// Header from the `blocks` segment, body built from the `transactions`
-    /// one — see [`Self::assembled_block`] for how, and for what is checked.
+    /// Header from the `headers` segment, body built from the `transactions`
+    /// one — see [`Self::recovered_from_tier`] for how, and for what is checked.
     ///
     /// Falls back to reth for any block the tier cannot produce, including one
     /// whose assembled body does not match its stored header.
@@ -540,7 +538,12 @@ impl<N: ProviderNodeTypes> BlockReader for ArkivProvider<N> {
     }
 
     fn block_by_transaction_id(&self, id: TxNumber) -> ProviderResult<Option<BlockNumber>> {
-        self.inner.block_by_transaction_id(id)
+        let Some((_, _, hash)) = self.transaction_row_at(id)? else {
+            return self.inner.block_by_transaction_id(id);
+        };
+        self.keyed_ordinal(segments::HEADERS, hash)?
+            .map(Some)
+            .ok_or(ProviderError::HeaderNotFound(hash.into()))
     }
 }
 
@@ -550,15 +553,9 @@ impl<N: ProviderNodeTypes> TransactionsProvider for ArkivProvider<N> {
     /// The ordinal the row named by this hash sits at — a name lookup, which
     /// is all a transaction number is here.
     fn transaction_id(&self, tx_hash: TxHash) -> ProviderResult<Option<TxNumber>> {
-        match self
-            .store
-            .segment_ordinal_of(segments::TRANSACTIONS, SegmentKey(tx_hash.0))
-        {
-            Ok(Some(ordinal)) => Ok(Some(ordinal)),
-            Ok(None) | Err(StoreError::NotImplemented) => self.inner.transaction_id(tx_hash),
-            Err(e) => Err(ProviderError::other(std::io::Error::other(format!(
-                "golemdb segment_ordinal_of(transactions): {e:?}"
-            )))),
+        match self.keyed_ordinal(segments::TRANSACTIONS, tx_hash)? {
+            Some(ordinal) => Ok(Some(ordinal)),
+            None => self.inner.transaction_id(tx_hash),
         }
     }
 
@@ -594,9 +591,8 @@ impl<N: ProviderNodeTypes> TransactionsProvider for ArkivProvider<N> {
     /// The transaction plus where it sat: its block, its index in that block,
     /// and the fee fields a receipt is read against.
     ///
-    /// The block comes from the row itself rather than an index — that is what
-    /// the block-hash column is for — and the index from the position of this
-    /// hash in the block's own list.
+    /// The containing block hash is stored with the transaction. Subtract
+    /// that block's first ordinal to obtain the transaction's local index.
     fn transaction_by_hash_with_meta(
         &self,
         tx_hash: TxHash,
@@ -604,24 +600,23 @@ impl<N: ProviderNodeTypes> TransactionsProvider for ArkivProvider<N> {
         let Some((transaction, _, block_hash)) = self.stored_transaction(tx_hash)? else {
             return self.inner.transaction_by_hash_with_meta(tx_hash);
         };
-        let (Some(header), Some(hashes)) = (
-            self.stored_header(block_hash)?,
-            self.block_transaction_hashes(block_hash)?,
-        ) else {
-            // The transaction is stored but its block is not. Rather than
-            // invent a position, let reth answer.
-            return self.inner.transaction_by_hash_with_meta(tx_hash);
-        };
-        let Some(index) = hashes.iter().position(|hash| *hash == tx_hash) else {
-            return Err(ProviderError::other(std::io::Error::other(format!(
-                "transaction {tx_hash} names block {block_hash} but is not in it"
-            ))));
-        };
+        let header = self
+            .stored_header(block_hash)?
+            .ok_or(ProviderError::HeaderNotFound(block_hash.into()))?;
+        let range = self.transaction_range(header.number())?;
+        let ordinal = self
+            .keyed_ordinal(segments::TRANSACTIONS, tx_hash)?
+            .filter(|ordinal| range.contains(ordinal))
+            .ok_or_else(|| {
+                ProviderError::other(std::io::Error::other(format!(
+                    "transaction {tx_hash} is outside block {block_hash}'s range {range:?}"
+                )))
+            })?;
         Ok(Some((
             transaction,
             TransactionMeta {
                 tx_hash,
-                index: index as u64,
+                index: ordinal - range.start,
                 block_hash,
                 block_number: header.number(),
                 base_fee: header.base_fee_per_gas(),
@@ -631,30 +626,19 @@ impl<N: ProviderNodeTypes> TransactionsProvider for ArkivProvider<N> {
         )))
     }
 
-    /// A block's transactions, read by the names its `blocks` row carries.
+    /// One commit's transactions in append order.
     fn transactions_by_block(
         &self,
         id: BlockHashOrNumber,
     ) -> ProviderResult<Option<Vec<Self::Transaction>>> {
-        let Some(block_hash) = self.block_hash_of(id)? else {
+        let Some((hash, header)) = self.stored_block(id)? else {
             return self.inner.transactions_by_block(id);
         };
-        let Some(hashes) = self.block_transaction_hashes(block_hash)? else {
-            return self.inner.transactions_by_block(id);
-        };
-        let mut transactions = Vec::with_capacity(hashes.len());
-        for hash in hashes {
-            // A block that names a transaction the store does not have is a
-            // half-written block, which adoption is supposed to make
-            // impossible. Loud rather than a short list.
-            let (transaction, _, _) = self.stored_transaction(hash)?.ok_or_else(|| {
-                ProviderError::other(std::io::Error::other(format!(
-                    "block {block_hash} names transaction {hash}, which is not stored"
-                )))
-            })?;
-            transactions.push(transaction);
-        }
-        Ok(Some(transactions))
+        let rows = self.block_rows(segments::TRANSACTIONS, header.number())?;
+        rows.iter()
+            .map(|row| Self::transaction_in_block(row, hash).map(|(tx, _)| tx))
+            .collect::<ProviderResult<Vec<_>>>()
+            .map(Some)
     }
 
     fn transactions_by_block_range(
@@ -743,27 +727,19 @@ impl<N: ProviderNodeTypes> ReceiptProvider for ArkivProvider<N> {
         }
     }
 
-    /// A block's receipts, in transaction order, read by the same names.
+    /// Receipts follow the same append order as the transactions.
     fn receipts_by_block(
         &self,
         block: BlockHashOrNumber,
     ) -> ProviderResult<Option<Vec<Self::Receipt>>> {
-        let Some(block_hash) = self.block_hash_of(block)? else {
+        let Some((_, header)) = self.stored_block(block)? else {
             return self.inner.receipts_by_block(block);
         };
-        let Some(hashes) = self.block_transaction_hashes(block_hash)? else {
-            return self.inner.receipts_by_block(block);
-        };
-        let mut receipts = Vec::with_capacity(hashes.len());
-        for hash in hashes {
-            let receipt = self.stored_receipt(hash)?.ok_or_else(|| {
-                ProviderError::other(std::io::Error::other(format!(
-                    "block {block_hash} names transaction {hash}, whose receipt is not stored"
-                )))
-            })?;
-            receipts.push(receipt);
-        }
-        Ok(Some(receipts))
+        let rows = self.block_rows(segments::RECEIPTS, header.number())?;
+        rows.iter()
+            .map(|row| Self::decode_receipt_row(row))
+            .collect::<ProviderResult<Vec<_>>>()
+            .map(Some)
     }
 
     fn receipts_by_tx_range(
@@ -827,7 +803,7 @@ impl<N: ProviderNodeTypes> BlockBodyIndicesProvider for ArkivProvider<N> {
     /// [`Store::segment_range_of`](arkiv_interfaces::store::Store::segment_range_of)
     /// has to place an empty range rather than return `0..0`.
     ///
-    /// Genesis has an empty body before the first transaction.
+    /// Genesis follows the same visibility rules as any other empty block.
     fn block_body_indices(
         &self,
         number: BlockNumber,
@@ -835,19 +811,7 @@ impl<N: ProviderNodeTypes> BlockBodyIndicesProvider for ArkivProvider<N> {
         if self.stored_at_height(number)?.is_none() {
             return self.inner.block_body_indices(number);
         }
-        if number == 0 {
-            return Ok(Some(StoredBlockBodyIndices::default()));
-        }
-        let commit = self.block_commit(number)?;
-        let range = match self.store.segment_range_of(segments::TRANSACTIONS, commit) {
-            Ok(range) => range,
-            Err(StoreError::NotImplemented) => return self.inner.block_body_indices(number),
-            Err(e) => {
-                return Err(ProviderError::other(std::io::Error::other(format!(
-                    "golemdb segment_range_of(transactions): {e:?}"
-                ))));
-            }
-        };
+        let range = self.transaction_range(number)?;
         Ok(Some(StoredBlockBodyIndices {
             first_tx_num: range.start,
             tx_count: range.end - range.start,
@@ -990,18 +954,69 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
         self.block_state(hash)
     }
 
-    /// The stored block a hash names, from the `blocks` segment.
-    ///
-    /// A direct read: the row's name *is* the block hash, so there is no index
-    /// to consult and no commit to resolve first.
-    fn stored_block_row(&self, hash: BlockHash) -> ProviderResult<Option<SegmentRow>> {
+    /// Only a published header identifies a committed body. Leave pending
+    /// blocks to the inner provider.
+    fn stored_block(
+        &self,
+        id: BlockHashOrNumber,
+    ) -> ProviderResult<Option<(BlockHash, HeaderTy<N>)>> {
+        match id {
+            BlockHashOrNumber::Number(number) => self.stored_at_height(number),
+            BlockHashOrNumber::Hash(hash) => {
+                Ok(self.stored_header(hash)?.map(|header| (hash, header)))
+            }
+        }
+    }
+
+    fn keyed_ordinal(&self, segment: &str, hash: B256) -> ProviderResult<Option<u64>> {
         self.store
-            .segment_get(segments::BLOCKS, SegmentAddress::Key(SegmentKey(hash.0)))
+            .segment_ordinal_of(segment, SegmentKey(hash.0))
             .map_err(|e| {
                 ProviderError::other(std::io::Error::other(format!(
-                    "golemdb segment_get(blocks): {e:?}"
+                    "{segment} ordinal for {hash}: {e:?}"
                 )))
             })
+    }
+
+    fn transaction_range(&self, number: BlockNumber) -> ProviderResult<core::ops::Range<TxNumber>> {
+        self.store
+            .segment_range_of(segments::TRANSACTIONS, self.block_commit(number)?)
+            .map_err(|e| {
+                ProviderError::other(std::io::Error::other(format!(
+                    "transaction range for block {number}: {e:?}"
+                )))
+            })
+    }
+
+    /// An empty vector means a retained empty block. In particular, keep
+    /// pruning errors distinct from both an empty block and a pending one.
+    fn block_rows(&self, segment: &str, number: BlockNumber) -> ProviderResult<Vec<SegmentRow>> {
+        self.store
+            .segment_rows_of(segment, self.block_commit(number)?)
+            .map_err(|e| {
+                ProviderError::other(std::io::Error::other(format!(
+                    "{segment} for block {number}: {e:?}"
+                )))
+            })
+    }
+
+    fn transaction_in_block(
+        row: &SegmentRow,
+        hash: BlockHash,
+    ) -> ProviderResult<(TxTy<N>, Address)> {
+        let (tx, sender, containing) = Self::decode_transaction_row(row)?;
+        if containing != hash {
+            return Err(ProviderError::other(std::io::Error::other(format!(
+                "transaction stored in block {hash} names block {containing}"
+            ))));
+        }
+        Ok((tx, sender))
+    }
+
+    fn assembled_block(&self, id: BlockHashOrNumber) -> ProviderResult<Option<BlockTy<N>>> {
+        Ok(self
+            .recovered_from_tier(id)?
+            .map(RecoveredBlock::into_block))
     }
 
     /// A whole block assembled from the tier, or `None` if it cannot be.
@@ -1025,18 +1040,22 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
     /// That is an assumption, so it is checked rather than trusted — the
     /// assembled body is accepted only if it hashes to the `ommers_hash`,
     /// `transactions_root` and `withdrawals_root` the stored header already
-    /// commits to. A block that fails is served from reth instead, so a wrong
-    /// assumption costs a fallback rather than a wrong block.
-    fn assembled_block(&self, id: BlockHashOrNumber) -> ProviderResult<Option<BlockTy<N>>> {
-        let Some(block_hash) = self.block_hash_of(id)? else {
+    /// commits to. Read the stored senders with their transactions in one pass.
+    fn recovered_from_tier(
+        &self,
+        id: BlockHashOrNumber,
+    ) -> ProviderResult<Option<RecoveredBlock<BlockTy<N>>>> {
+        let Some((block_hash, header)) = self.stored_block(id)? else {
             return Ok(None);
         };
-        let (Some(header), Some(transactions)) = (
-            self.stored_header(block_hash)?,
-            self.transactions_by_block(block_hash.into())?,
-        ) else {
-            return Ok(None);
-        };
+        let rows = self.block_rows(segments::TRANSACTIONS, header.number())?;
+        let mut transactions = Vec::with_capacity(rows.len());
+        let mut senders = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (tx, sender) = Self::transaction_in_block(&row, block_hash)?;
+            transactions.push(tx);
+            senders.push(sender);
+        }
 
         // Withdrawals follow the header: a header with no withdrawals root
         // predates them, one with a root has a list, which Arkiv keeps empty.
@@ -1066,64 +1085,8 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
                 "assembled block body does not round-trip through RLP: {e}"
             )))
         })?;
-        Ok(Some(reth_primitives_traits::Block::new(header, body)))
-    }
-
-    /// A whole block plus the senders of its transactions, both from the tier.
-    ///
-    /// The senders ride on the transaction rows, so recovering a block costs
-    /// no signature recovery — which is the reason they are stored at all.
-    fn recovered_from_tier(
-        &self,
-        id: BlockHashOrNumber,
-    ) -> ProviderResult<Option<RecoveredBlock<BlockTy<N>>>> {
-        let Some(block_hash) = self.block_hash_of(id)? else {
-            return Ok(None);
-        };
-        let Some(block) = self.assembled_block(block_hash.into())? else {
-            return Ok(None);
-        };
-        let Some(hashes) = self.block_transaction_hashes(block_hash)? else {
-            return Ok(None);
-        };
-        let mut senders = Vec::with_capacity(hashes.len());
-        for hash in hashes {
-            let (_, sender, _) = self.stored_transaction(hash)?.ok_or_else(|| {
-                ProviderError::other(std::io::Error::other(format!(
-                    "block {block_hash} names transaction {hash}, which is not stored"
-                )))
-            })?;
-            senders.push(sender);
-        }
+        let block = reth_primitives_traits::Block::new(header, body);
         Ok(Some(RecoveredBlock::new(block, senders, block_hash)))
-    }
-
-    /// The transaction hashes a block contains, in order, from its `blocks`
-    /// row. `None` if the store has no such block.
-    ///
-    /// These are what turn every block-addressed read into a set of point
-    /// reads by name: the *n*th hash names the *n*th transaction and the *n*th
-    /// receipt.
-    fn block_transaction_hashes(&self, hash: BlockHash) -> ProviderResult<Option<Vec<B256>>> {
-        let Some(row) = self.stored_block_row(hash)? else {
-            return Ok(None);
-        };
-        Ok(Some(
-            segments::decode_block(&row)
-                .map_err(|e| ProviderError::other(std::io::Error::other(e)))?
-                .transactions,
-        ))
-    }
-
-    /// Resolve a block id to the hash the segments are named by.
-    ///
-    /// A number goes through reth, which still owns the number-to-hash
-    /// mapping — see [`Self::stored_header`].
-    fn block_hash_of(&self, id: BlockHashOrNumber) -> ProviderResult<Option<BlockHash>> {
-        match id {
-            BlockHashOrNumber::Hash(hash) => Ok(Some(hash)),
-            BlockHashOrNumber::Number(number) => self.block_hash(number),
-        }
     }
 
     /// One transaction by its hash, with its sender and its block.
@@ -1213,23 +1176,33 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
     /// row is consensus RLP, so any header type that round-trips through RLP
     /// reads it.
     fn stored_header(&self, hash: BlockHash) -> ProviderResult<Option<HeaderTy<N>>> {
-        let Some(row) = self.stored_block_row(hash)? else {
+        let Some(row) = self
+            .store
+            .segment_get(segments::HEADERS, SegmentAddress::Key(SegmentKey(hash.0)))
+            .map_err(|e| {
+                ProviderError::other(std::io::Error::other(format!("header {hash}: {e:?}")))
+            })?
+        else {
             return Ok(None);
         };
-        Self::header_of_row(&row).map(Some)
+        let header = Self::header_of_row(&row)?;
+        if header.hash_slow() != hash {
+            return Err(ProviderError::other(std::io::Error::other(
+                "header does not match its key",
+            )));
+        }
+        Ok(Some(header))
     }
 
-    /// The header column of a `blocks` row, decoded.
+    /// The header column of a `headers` row, decoded.
     fn header_of_row(row: &SegmentRow) -> ProviderResult<HeaderTy<N>> {
-        let [header, _] = row.as_slice() else {
+        let [header] = row.as_slice() else {
             return Err(ProviderError::other(std::io::Error::other(
-                "a blocks row has two columns",
+                "a headers row has one column",
             )));
         };
-        alloy_rlp::Decodable::decode(&mut header.as_slice()).map_err(|e| {
-            ProviderError::other(std::io::Error::other(format!(
-                "blocks row header is not RLP: {e}"
-            )))
+        alloy_rlp::decode_exact(header).map_err(|e| {
+            ProviderError::other(std::io::Error::other(format!("header is not RLP: {e}")))
         })
     }
 
@@ -1285,7 +1258,7 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
     /// A `receipts` row by ordinal.
     ///
     /// The same ordinal as the transaction it belongs to: `rows_for_block`
-    /// appends one receipt per transaction over the same hash list, so the two
+    /// appends one receipt per transaction in the same order, so the two
     /// segments carry identical ordinal sequences. That is what makes
     /// `receipt(id)` a direct read rather than a lookup through the block.
     fn receipt_row_at(&self, id: TxNumber) -> ProviderResult<Option<ReceiptTy<N>>> {
@@ -1300,7 +1273,7 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
         row.as_deref().map(Self::decode_receipt_row).transpose()
     }
 
-    /// The hash and header of the block at `number`, from the `blocks`
+    /// The hash and header of the block at `number`, from the `headers`
     /// segment, or `None` if the segment does not reach that height.
     fn stored_at_height(
         &self,

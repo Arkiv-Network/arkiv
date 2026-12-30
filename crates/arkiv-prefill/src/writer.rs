@@ -12,7 +12,7 @@
 //!   node's transaction wrapper, which a prefill never goes through. The
 //!   executor still computes gas; it is ignored.
 //!
-//! The commit is tagged with the archive's hash, computed from the very bytes
+//! The commit stores the archive's hash, computed from the very bytes
 //! the entities were read from ([`Entities::hash`]), and counts one more
 //! archive in the prefill record ([`prefill::bump`]).
 //!
@@ -26,6 +26,7 @@ use arkiv_interfaces::primitives::BlockNumber;
 use arkiv_interfaces::statemanager::{BlockRef, StateView};
 use arkiv_interfaces::store::{BranchId, CommitId, StoreExt};
 use arkiv_reth_executor::ArkivExecutor;
+use arkiv_reth_statemanager::segments::PREFILL_ARCHIVES;
 use arkiv_tokenomics::FeeSchedule;
 use eyre::{Result, eyre};
 
@@ -36,7 +37,7 @@ use crate::Archive;
 pub struct Written {
     /// The commit holding the archive.
     pub commit: CommitId,
-    /// The archive's hash, which tags that commit.
+    /// The archive digest stored alongside this commit.
     pub hash: B256,
     /// How many entities it wrote.
     pub entities: u64,
@@ -68,7 +69,7 @@ pub fn write_archive<S: StoreExt + Clone>(
     let written =
         stage(store, archive, chain_id, schedule, branch, origin).and_then(|(hash, entities)| {
             let commit = store
-                .commit_tagged(branch, hash.0)
+                .commit(branch)
                 .map_err(|e| eyre!("commit {}: {e:?}", archive.index().display()))?;
             Ok(Written {
                 commit,
@@ -141,7 +142,17 @@ fn stage<S: StoreExt + Clone>(
             archive.index().display()
         )
     })?;
-    prefill::bump(store, branch).map_err(|e| eyre!("count the archive: {e:?}"))?;
+    let count = prefill::bump(store, branch).map_err(|e| eyre!("count the archive: {e:?}"))?;
+    store
+        .seal(branch)
+        .map_err(|e| eyre!("seal archive: {e:?}"))?;
+    let ordinal = store
+        .segment_append(branch, PREFILL_ARCHIVES, None, vec![hash.to_vec()])
+        .map_err(|e| eyre!("append archive digest: {e:?}"))?;
+    eyre::ensure!(
+        ordinal == count - 1,
+        "archive ordinal {ordinal} disagrees with archive count {count}"
+    );
     Ok((hash, entities))
 }
 
@@ -205,7 +216,7 @@ mod tests {
     /// entity, the commit carries the archive's hash and counts the archive.
     /// An expiry far past `max_lifetime` (7,884,000 here) stands.
     #[test]
-    fn an_archive_becomes_one_tagged_commit() {
+    fn an_archive_and_its_digest_are_committed_together() {
         let store = started(2);
         let far = 1_000_000_000;
         let (_dir, archive) = archive(&[
@@ -216,7 +227,12 @@ mod tests {
         assert_eq!(written.entities, 2);
         assert_eq!(written.hash, archive.hash().unwrap());
         assert_eq!(store.head(), written.commit);
-        assert_eq!(store.tag_of(written.commit).unwrap(), Some(written.hash.0));
+        assert_eq!(
+            store
+                .segment_rows_of(PREFILL_ARCHIVES, written.commit)
+                .unwrap(),
+            vec![vec![written.hash.to_vec()]]
+        );
         assert_eq!(
             prefill::read(&*store, ReadTarget::Commit(written.commit))
                 .unwrap()
