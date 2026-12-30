@@ -3020,7 +3020,7 @@ async fn a_bad_arkiv_section_stops_the_node() {
 /// root and is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_golemdb_store_with_another_genesis_root_is_refused() {
-    use arkiv_reth_statemanager::{GenesisAccount, HostStore, seed_genesis, segments};
+    use arkiv_reth_statemanager::{GenesisAccount, HostStore, OwnedBranch, segments, write_alloc};
     let example = concat!(env!("CARGO_MANIFEST_DIR"), "/../../genesis/example.json");
     let mut node = NodeBuilder::new(env!("CARGO_BIN_EXE_arkiv-reth"))
         .chain(example)
@@ -3059,7 +3059,9 @@ async fn a_golemdb_store_with_another_genesis_root_is_refused() {
         balance: U256::from(1),
         nonce: 0,
     };
-    seed_genesis(&store, genesis_hash.0, [other]).unwrap();
+    let branch = OwnedBranch::begin(&store).unwrap();
+    write_alloc(&store, branch.id(), [other]).unwrap();
+    branch.commit_tagged(genesis_hash.0).unwrap();
     drop(store);
 
     node.restart();

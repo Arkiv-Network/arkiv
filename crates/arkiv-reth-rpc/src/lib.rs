@@ -25,7 +25,7 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::B256;
 use arkiv_interfaces::primitives::BlockNumber;
 use arkiv_interfaces::query::{AnnotKey, AnnotVal, BuiltIn, Query};
-use arkiv_interfaces::store::{CommitId, Sort, StoreError, StoreExt};
+use arkiv_interfaces::store::{CommitId, Sort, StoreError};
 use arkiv_reth_statemanager::{BlockSeals, CommitWaitError, HostStore};
 use arkiv_rpc_types::entity::{EntityData, Projection, entity_data_from};
 use arkiv_rpc_types::method::{BlockTimingView, CountRequest, QueryOptions, QueryResponse};
@@ -204,9 +204,8 @@ struct Resolved {
 /// The block a read answers for and the store commit that holds its state:
 /// the tip when `block` is `None`, else that block.
 ///
-/// Each adopted commit is tagged with its block hash, so a block resolves to
-/// its own commit — history without any per-store history machinery, and
-/// bounded by the store's retention rather than by reth's pruning.
+/// Resolve the canonical hash against the committed block row before
+/// deriving its commit. State availability is checked by the actual read.
 ///
 /// reth makes a block canonical a moment before adoption commits it, so a read
 /// at the tip waits for the tip's commit. If that commit is not coming the read
@@ -258,10 +257,9 @@ where
         .block_hash(number)
         .map_err(|e| internal_error(format!("block_hash({number}): {e:?}")))?
         .ok_or_else(|| block_unavailable(number, tip, "no header for this block"))?;
-    // GolemDB drops a block's tag with its state. A store that keeps tags
-    // longer says so when the read runs: see `read_at`.
-    let commit = store
-        .commit_by_tag(hash.0)
+    let commit = seals
+        .commits()
+        .by_hash(store, hash.0)
         .map_err(|e| internal_error(format!("resolve commit for block {number}: {e:?}")))?
         .ok_or_else(|| block_unavailable(number, tip, NOT_RETAINED))?;
     Ok(Resolved {
@@ -717,15 +715,10 @@ mod tests {
     /// The entity block 2 creates.
     const ENTITY: [u8; 32] = [0x11; 32];
 
-    /// Block `n`'s hash.
-    fn hash(n: u64) -> B256 {
-        B256::repeat_byte(n as u8 + 1)
-    }
-
-    /// reth, as far as a read can tell: block `n` is `hash(n)`, and block 2 is
-    /// the head.
+    /// The two durable headers and the tip awaiting adoption.
     #[derive(Default)]
     struct Chain {
+        hashes: [B256; 3],
         /// How often the head was asked for.
         asked: AtomicU64,
         /// Run when the head is asked for a second time. A read asks again
@@ -737,11 +730,11 @@ mod tests {
 
     impl BlockHashReader for Chain {
         fn block_hash(&self, number: u64) -> ProviderResult<Option<B256>> {
-            Ok((number <= 2).then(|| hash(number)))
+            Ok(self.hashes.get(number as usize).copied())
         }
 
         fn canonical_hashes_range(&self, start: u64, end: u64) -> ProviderResult<Vec<B256>> {
-            Ok((start..end).map(hash).collect())
+            Ok((start..end).map(|n| self.hashes[n as usize]).collect())
         }
     }
 
@@ -753,7 +746,7 @@ mod tests {
                 Err(ProviderError::BestBlockNotFound)
             } else {
                 Ok(reth_chainspec::ChainInfo {
-                    best_hash: hash(2),
+                    best_hash: self.hashes[2],
                     best_number: 2,
                 })
             };
@@ -774,7 +767,11 @@ mod tests {
         }
 
         fn block_number(&self, block: B256) -> ProviderResult<Option<u64>> {
-            Ok((0..=2).find(|&n| hash(n) == block))
+            Ok(self
+                .hashes
+                .iter()
+                .position(|&hash| hash == block)
+                .map(|i| i as u64))
         }
     }
 
@@ -802,7 +799,13 @@ mod tests {
                 None,
                 arkiv_golemdb::PricingConfig::zero(),
             ),
-            segments: vec![],
+            segments: arkiv_reth_statemanager::segments::ALL
+                .iter()
+                .map(|&(name, columns)| arkiv_golemdb::SegmentSpec {
+                    name: name.to_owned(),
+                    columns,
+                })
+                .collect(),
         };
         Arc::new(arkiv_golemdb::GolemDbStore::open_memory(&config).unwrap())
     }
@@ -812,6 +815,7 @@ mod tests {
     /// sealed, and reth already reports it as the head and serves its receipt.
     struct BeforeAdoption {
         chain: Chain,
+        rows: Vec<arkiv_reth_statemanager::SegmentWrite>,
         store: HostStore,
         seals: BlockSeals,
         /// The state root block 2 sealed.
@@ -821,10 +825,41 @@ mod tests {
     impl BeforeAdoption {
         fn new() -> Self {
             let store = memory_golemdb();
-            for n in 0..=1 {
-                let branch = store.begin(None).expect("begin");
-                store.commit_tagged(branch, hash(n).0).expect("commit");
-            }
+            let mut chain = Chain::default();
+            let seals = BlockSeals::default();
+            let genesis = OwnedBranch::begin(&store).unwrap();
+            let published = seals
+                .commits()
+                .commit_genesis(genesis, |state_root| {
+                    Ok(alloy_consensus::Header {
+                        state_root,
+                        ..Default::default()
+                    })
+                })
+                .unwrap();
+            chain.hashes[0] = published.block_zero;
+            let first = OwnedBranch::begin(&store).unwrap();
+            let sealed = seals
+                .seal(ExecutionKey::new(1, vec![]), first, None)
+                .unwrap();
+            let header = alloy_consensus::Header {
+                number: 1,
+                state_root: sealed.state_root.into(),
+                ..Default::default()
+            };
+            chain.hashes[1] = header.hash_slow();
+            let rows = arkiv_reth_statemanager::segments::rows_for_block(
+                &header,
+                &[],
+                &[],
+                &[],
+                chain.hashes[1],
+            )
+            .unwrap();
+            seals
+                .adopt(&store, 1, chain.hashes[1].0, sealed.state_root, &rows)
+                .unwrap()
+                .unwrap();
             let entity = Entity {
                 key: ENTITY,
                 created_at: 2,
@@ -841,13 +876,27 @@ mod tests {
                     None,
                 )
                 .expect("create");
-            let seals = BlockSeals::default();
             let state_root = seals
                 .seal(ExecutionKey::new(2, vec![]), branch, None)
                 .expect("seal")
                 .state_root;
+            let header = alloy_consensus::Header {
+                number: 2,
+                state_root: state_root.into(),
+                ..Default::default()
+            };
+            chain.hashes[2] = header.hash_slow();
+            let rows = arkiv_reth_statemanager::segments::rows_for_block(
+                &header,
+                &[],
+                &[],
+                &[],
+                chain.hashes[2],
+            )
+            .unwrap();
             Self {
-                chain: Chain::default(),
+                chain,
+                rows,
                 store,
                 seals,
                 state_root,
@@ -857,15 +906,21 @@ mod tests {
         /// Adoption commits block 2.
         fn adopt(&self) {
             self.seals
-                .adopt(&self.store, 2, hash(2).0, self.state_root, &[])
+                .adopt(
+                    &self.store,
+                    2,
+                    self.chain.hashes[2].0,
+                    self.state_root,
+                    &self.rows,
+                )
                 .expect("adopt")
                 .expect("block 2 was sealed");
-            self.seals.finish_adoption(hash(2).0);
+            self.seals.finish_adoption(self.chain.hashes[2].0);
         }
 
         /// Adoption finishes with block 2 without committing it.
         fn finish_without_commit(&self) {
-            self.seals.finish_adoption(hash(2).0);
+            self.seals.finish_adoption(self.chain.hashes[2].0);
         }
 
         /// What `read` answers when `adoption` runs only once the read has
@@ -989,7 +1044,7 @@ mod tests {
             node.chain.broken.store(true, Ordering::SeqCst);
             // Adoption finishing with any block wakes the read, which asks for
             // the head again.
-            node.seals.finish_adoption(hash(1).0);
+            node.seals.finish_adoption(node.chain.hashes[1].0);
         });
         assert_eq!(failed, Err(INTERNAL_ERROR_CODE));
     }

@@ -30,6 +30,10 @@ impl OwnedBranch {
         })
     }
 
+    pub(crate) fn store(&self) -> &HostStore {
+        &self.store
+    }
+
     pub fn id(&self) -> BranchId {
         self.id
             .expect("an OwnedBranch holds its id until it is consumed")

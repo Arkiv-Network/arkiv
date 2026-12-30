@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use alloy_primitives::B256;
 use arkiv_reth_chainspec::{ArkivChainSpec, ArkivChainSpecParser};
-use arkiv_reth_statemanager::{GenesisAccount, HostStore, seed_genesis};
+use arkiv_reth_statemanager::{GenesisAccount, HostStore, OwnedBranch, write_alloc};
 use reth_cli::chainspec::ChainSpecParser;
 use reth_ethereum::chainspec::EthChainSpec;
 
@@ -50,15 +50,11 @@ fn genesis_root(spec: &ArkivChainSpec) -> eyre::Result<B256> {
         .map_err(|e| eyre::eyre!("compute GolemDB's genesis root: {e}"))?;
     let store: HostStore = Arc::new(store);
     let accounts = GenesisAccount::from_alloc(&spec.genesis().alloc);
-    // The commit's tag sits outside the state root, so any tag gives the same
-    // root.
-    let commit = seed_genesis(&store, [0; 32], accounts)
-        .map_err(|e| eyre::eyre!("compute GolemDB's genesis root: {e:?}"))?
-        .ok_or_else(|| eyre::eyre!("compute GolemDB's genesis root: the store has a genesis"))?;
-    let root = store
-        .commit_hash(commit)
-        .map_err(|e| eyre::eyre!("compute GolemDB's genesis root: {e:?}"))?;
-    Ok(B256::from(root))
+    // Sealing needs neither a dummy block hash nor a published commit.
+    let compute = |e| eyre::eyre!("compute GolemDB's genesis root: {e:?}");
+    let branch = OwnedBranch::begin(&store).map_err(compute)?;
+    write_alloc(&store, branch.id(), accounts).map_err(compute)?;
+    Ok(B256::from(branch.seal().map_err(compute)?.state_root))
 }
 
 #[cfg(test)]
@@ -95,6 +91,32 @@ mod tests {
             node.genesis_hash(),
             specs(|_| {}).0.genesis_hash(),
             "the same file, the same genesis"
+        );
+    }
+
+    #[test]
+    fn published_genesis_matches_the_node_chain_spec() {
+        use arkiv_reth_statemanager::prepare_genesis;
+        let (node, _) = specs(|_| {});
+        let store: HostStore = Arc::new(
+            arkiv_golemdb::GolemDbStore::open_memory(&crate::golemdb_config(&node).unwrap())
+                .unwrap(),
+        );
+        let commits = prepare_genesis(
+            &store,
+            node.genesis_header(),
+            None,
+            GenesisAccount::from_alloc(&node.genesis().alloc),
+        )
+        .unwrap();
+        assert_eq!(commits.head_header(&store).unwrap(), *node.genesis_header());
+        assert_eq!(
+            commits.by_hash(&store, node.genesis_hash().0).unwrap(),
+            Some(commits.genesis())
+        );
+        assert_eq!(
+            store.commit_hash(commits.genesis()).unwrap(),
+            node.genesis_header().state_root.0
         );
     }
 

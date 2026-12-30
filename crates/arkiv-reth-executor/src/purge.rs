@@ -190,19 +190,26 @@ mod tests {
 
     /// A GolemDB store holding `entities`, committed.
     fn store_with(entities: impl IntoIterator<Item = Entity>) -> HostStore {
-        with_entities(crate::tests::host_store(1), entities)
+        with_entities(crate::tests::empty_host_store(1), entities)
     }
 
     /// `store` with `entities` added, committed.
     fn with_entities(store: HostStore, entities: impl IntoIterator<Item = Entity>) -> HostStore {
-        let branch = store.begin(None).expect("begin");
-        let mut view = view_on(&store, branch);
+        let branch = arkiv_reth_statemanager::OwnedBranch::begin(&store).unwrap();
+        let mut view = view_on(&store, branch.id());
         for entity in entities {
             view.update_entity(EntityUpdates::create(entity))
                 .expect("create");
         }
         StateView::commit(&mut view).expect("stage");
-        store.commit(branch).expect("commit");
+        arkiv_reth_statemanager::BlockCommits::default()
+            .commit_genesis(branch, |state_root| {
+                Ok(alloy_consensus::Header {
+                    state_root,
+                    ..Default::default()
+                })
+            })
+            .unwrap();
         store
     }
 
@@ -336,9 +343,16 @@ mod tests {
         let root = seals
             .root_of(&ExecutionKey::new(height, vec![]))
             .expect("the block is sealed");
-        let hash = [u8::try_from(height).expect("a low block"); 32];
+        let header = alloy_consensus::Header {
+            number: height,
+            state_root: root.into(),
+            ..Default::default()
+        };
+        let hash = header.hash_slow();
+        let rows = arkiv_reth_statemanager::segments::rows_for_block(&header, &[], &[], &[], hash)
+            .unwrap();
         seals
-            .adopt(store, height, hash, root, &[])
+            .adopt(store, height, hash.0, root, &rows)
             .expect("adopt")
             .expect("the block is saved");
     }
@@ -454,7 +468,13 @@ mod tests {
                 .expect("a valid genesis file");
             let config = GolemDbConfig {
                 genesis: spec.golemdb().expect("GolemDB settings").clone(),
-                segments: vec![],
+                segments: arkiv_reth_statemanager::segments::ALL
+                    .iter()
+                    .map(|&(name, columns)| arkiv_golemdb::SegmentSpec {
+                        name: name.to_owned(),
+                        columns,
+                    })
+                    .collect(),
                 host_schemas: vec![host_metering_schema()],
             };
             let store = GolemDbStore::open_memory(&config).expect("open GolemDB");

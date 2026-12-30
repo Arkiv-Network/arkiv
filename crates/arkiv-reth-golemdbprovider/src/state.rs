@@ -10,25 +10,12 @@
 //! | `storage` | always `None` — Arkiv runs no EVM |
 //! | `bytecode_by_hash` | always `None`, for the same reason |
 //!
-//! The other fourteen are trie-shaped or about block hashes, and still
-//! delegate. They follow in their own PRs (#145).
-//!
-//! # Which commit a provider reads at
-//!
-//! reth asks for state at a block; the store numbers commits. The two are
-//! bridged by the commit's host tag, which is the block hash — so a provider
-//! for a block hash resolves it with
-//! [`commit_by_tag`](arkiv_interfaces::store::Store::commit_by_tag), and a
-//! provider for a block *number* asks reth for that number's hash first.
-//!
-//! Deliberately no arithmetic. Commit numbers are offset by one from block
-//! numbers today, and that relationship holds only while one store has served
-//! exactly one chain from genesis; a store restored from a snapshot or trimmed
-//! by retention breaks it. Going through the tag is correct in every case.
+//! The provider resolves adopted blocks through their keyed headers. A block
+//! at height N is N commits after genesis, even after pruning. The commit for
+//! block zero accounts for any prefill performed before the chain started.
 
-use alloy_consensus::Header;
 use alloy_primitives::{Address, B256, BlockHash, BlockNumber, Bytes, StorageKey, StorageValue};
-use arkiv_interfaces::store::{SegmentOrdinal, SegmentRow, Store as _, StoreError};
+use arkiv_interfaces::store::{Store as _, StoreError};
 use arkiv_reth_statemanager::{
     AccountReadError, GolemAccounts, HostStore, StoredAccount, segments,
 };
@@ -46,7 +33,6 @@ use reth_trie::{
     MultiProof, MultiProofTargets, MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInput,
     updates::TrieUpdates,
 };
-use std::sync::{Arc, OnceLock};
 
 /// A `StateProvider` whose accounts come from GolemDB and whose trie-shaped
 /// answers still come from reth's.
@@ -57,9 +43,6 @@ pub struct ArkivStateProvider {
     accounts: GolemAccounts<HostStore>,
     /// The point in the chain it answers for.
     view: View,
-    /// The block number of the `blocks` segment's first row, shared with the
-    /// provider that built this so the lookup is resolved once per process.
-    blocks_base: Arc<OnceLock<BlockNumber>>,
 }
 
 /// The point in the chain a provider answers for.
@@ -74,7 +57,7 @@ enum View {
 
 impl ArkivStateProvider {
     /// The state of `block`, answering accounts from `accounts`, which read at
-    /// the commit whose tag is `block`.
+    /// the commit identified by the stored header for `block`.
     ///
     /// GolemDB reads a past commit only while its history holds it. When the
     /// blocks committed before a read push the commit out, the read is refused
@@ -83,13 +66,11 @@ impl ArkivStateProvider {
         store: HostStore,
         accounts: GolemAccounts<HostStore>,
         block: BlockHash,
-        blocks_base: Arc<OnceLock<BlockNumber>>,
     ) -> Self {
         Self {
             store,
             accounts,
             view: View::Block(block),
-            blocks_base,
         }
     }
 
@@ -97,16 +78,11 @@ impl ArkivStateProvider {
     ///
     /// When the blocks committed before an account read push its commit out
     /// of GolemDB's history, the read runs once more, at the new head.
-    pub const fn latest(
-        store: HostStore,
-        accounts: GolemAccounts<HostStore>,
-        blocks_base: Arc<OnceLock<BlockNumber>>,
-    ) -> Self {
+    pub const fn latest(store: HostStore, accounts: GolemAccounts<HostStore>) -> Self {
         Self {
             store,
             accounts,
             view: View::Latest,
-            blocks_base,
         }
     }
 
@@ -200,26 +176,13 @@ fn no_proofs<T>(method: &'static str) -> ProviderResult<T> {
 }
 
 impl BlockHashReader for ArkivStateProvider {
-    /// From the `blocks` segment, by the height's ordinal.
-    ///
-    /// `None` outside the segment -- a height below its first row or above
-    /// its last, or one older than the store keeps. There is no longer a
-    /// fallback to reth: this node does not write reth's database, so the
-    /// only thing behind it is the genesis allocation.
+    /// A retained block's ordinal is its height.
     fn block_hash(&self, number: BlockNumber) -> ProviderResult<Option<B256>> {
-        let Some(base) = self.blocks_base()? else {
+        let Some(row) = crate::blocks::block_row(&self.store, number)? else {
             return Ok(None);
         };
-        let Some(ordinal) = number.checked_sub(base) else {
-            return Ok(None);
-        };
-        let Some(row) = self.block_row(ordinal)? else {
-            return Ok(None);
-        };
-        let header = decode_row(&row)?;
-        if header.number != number {
-            return Ok(None);
-        }
+        let header = segments::decode_header(&row).map_err(ProviderError::other)?;
+        crate::blocks::check_number(number, header.number)?;
         Ok(Some(header.hash_slow()))
     }
 
@@ -353,31 +316,6 @@ impl HashedPostStateProvider for ArkivStateProvider {
     }
 }
 
-impl ArkivStateProvider {
-    /// A row of the `blocks` segment, by ordinal, if the store keeps it.
-    fn block_row(&self, ordinal: SegmentOrdinal) -> ProviderResult<Option<SegmentRow>> {
-        crate::blocks::block_row(&self.store, ordinal)
-    }
-
-    /// The block number of the segment's first row, resolved once.
-    fn blocks_base(&self) -> ProviderResult<Option<BlockNumber>> {
-        crate::blocks::blocks_base(&self.store, &self.blocks_base, |row| {
-            Ok(decode_row(row)?.number)
-        })
-    }
-}
-
-/// The header a `blocks` row carries.
-fn decode_row(row: &SegmentRow) -> ProviderResult<Header> {
-    segments::decode_block(row)
-        .map(|block| block.header)
-        .map_err(|e| {
-            ProviderError::other(std::io::Error::other(format!(
-                "golemdb blocks row is malformed: {e}"
-            )))
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,12 +326,13 @@ mod tests {
     };
     use arkiv_interfaces::entity_records::{MAX_RECORD_CELLS, MAX_RECORD_INDEXED_CELLS};
     use arkiv_interfaces::store::{Cell, CellChange, CellName, CommitId, TypeId};
-    use arkiv_reth_statemanager::{GenesisAccount, seed_genesis};
+    use arkiv_reth_statemanager::{GenesisAccount, OwnedBranch, write_alloc};
+    use std::sync::Arc;
     use tempfile::TempDir;
 
     const ALICE: Address = Address::repeat_byte(0xaa);
 
-    /// The block genesis is committed as: `seed_genesis` tags it so.
+    /// The genesis hash used by the account fixture.
     const GENESIS: BlockHash = BlockHash::repeat_byte(7);
 
     /// A GolemDB store in `dir`, keeping `window` commits besides the head,
@@ -427,7 +366,9 @@ mod tests {
             balance: U256::from(balance),
             nonce: 0,
         };
-        let commit = seed_genesis(&store, [7; 32], [alice]).unwrap().unwrap();
+        let branch = OwnedBranch::begin(&store).unwrap();
+        write_alloc(&store, branch.id(), [alice]).unwrap();
+        let commit = branch.commit_tagged(GENESIS.0).unwrap();
         (store, commit)
     }
 
@@ -453,13 +394,13 @@ mod tests {
     /// The genesis block's state, at `commit`.
     fn genesis_state(store: &HostStore, commit: CommitId) -> ArkivStateProvider {
         let accounts = GolemAccounts::new(store.clone(), commit);
-        ArkivStateProvider::at_block(store.clone(), accounts, GENESIS, Arc::default())
+        ArkivStateProvider::at_block(store.clone(), accounts, GENESIS)
     }
 
     /// The latest state, at `commit` for now.
     fn latest_state(store: &HostStore, commit: CommitId) -> ArkivStateProvider {
         let accounts = GolemAccounts::new(store.clone(), commit);
-        ArkivStateProvider::latest(store.clone(), accounts, Arc::default())
+        ArkivStateProvider::latest(store.clone(), accounts)
     }
 
     fn balance(state: &ArkivStateProvider) -> ProviderResult<U256> {

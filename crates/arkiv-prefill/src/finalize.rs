@@ -1,40 +1,22 @@
 //! Finalizing a prefill: the commit that becomes block 0.
 //!
-//! Once every archive is in, block 0 is one more commit, with nothing in it of
-//! its own. The order works out although that commit is tagged with a hash
-//! that depends on its own root, because tags sit outside the root:
+//! Finalization seals a commit with no state changes. The genesis file uses
+//! the sealed root to construct the header. Its row and commit tag are both
+//! outside the state root and are published together with the sealed state.
 //!
-//! ```text
-//! seal the empty commit → GolemDB's root, 0x5e9c…
-//!   → genesis file gets "prefilledBlockZeroStateRoot": "0x5e9c…"
-//!   → block 0's header, and its hash 0x1d44…
-//!   → commit, tagged 0x1d44…          (the root does not change)
-//! ```
-//!
-//! [`finalize`] does the store's part and asks its caller for block 0's hash,
-//! so the hash is computed exactly as the node computes it from the genesis
-//! file. [`set_prefilled_root`] writes the root into the genesis file.
+//! [`set_prefilled_root`] writes the root into the genesis file.
 
+use alloy_consensus::Header;
 use alloy_primitives::B256;
 use arkiv_golemdb_state::prefill;
-use arkiv_interfaces::store::{CommitId, ReadTarget, Store, StoreExt};
-use arkiv_reth_statemanager::{HostStore, StoreState, classify};
+use arkiv_interfaces::store::{ReadTarget, Store};
+use arkiv_reth_statemanager::{BlockCommits, HostStore, OwnedBranch, StoreState, classify};
 use eyre::{Result, bail, ensure, eyre};
 use serde_json::Value;
 
 use crate::run::{NO_BLOCK_ZERO, check_genesis};
 
-/// What finalizing produced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Finalized {
-    /// Block 0's state root: what the genesis file's
-    /// `prefilledBlockZeroStateRoot` says.
-    pub root: B256,
-    /// Block 0's hash, which the commit is tagged with.
-    pub block_zero: B256,
-    /// The commit that is block 0.
-    pub commit: CommitId,
-}
+pub use arkiv_reth_statemanager::GenesisCommit as Finalized;
 
 /// Finalize the prefill in `store`: commit block 0 on top of the last archive.
 ///
@@ -44,7 +26,7 @@ pub struct Finalized {
 /// - `expected_root` is the file's `prefilledBlockZeroStateRoot`, if it
 ///   already has one. That is an audit run: someone checking the published
 ///   root from the published archives, who is refused if the root differs.
-/// - `block_zero_of` gives block 0's hash for a root: the genesis file's header
+/// - `block_zero_of` builds block 0 for a root: the genesis file's header
 ///   with that root, as the node builds it.
 ///
 /// Only a store with every archive in is finalized. On any error nothing is
@@ -53,7 +35,7 @@ pub fn finalize(
     store: &HostStore,
     genesis_hash: [u8; 32],
     expected_root: Option<B256>,
-    block_zero_of: impl FnOnce(B256) -> Result<B256>,
+    block_zero_of: impl FnOnce(B256) -> Result<Header>,
 ) -> Result<Finalized> {
     match classify(store, NO_BLOCK_ZERO)? {
         StoreState::ArkivPrefillDone => {}
@@ -84,16 +66,18 @@ pub fn finalize(
         .ok_or_else(|| eyre!("the store has no prefill record"))?;
     check_genesis(counters.genesis_hash, genesis_hash)?;
 
-    let branch = store
-        .begin(None)
-        .map_err(|e| eyre!("open block 0's commit: {e:?}"))?;
-    match seal_and_commit(store, branch, expected_root, block_zero_of) {
-        Ok(finalized) => Ok(finalized),
-        Err(error) => {
-            let _ = store.discard(branch);
-            Err(error)
+    let branch = OwnedBranch::begin(store).map_err(|e| eyre!("open block 0's commit: {e:?}"))?;
+    let commits = BlockCommits::after_prefill(counters.total)?;
+    commits.commit_genesis(branch, |root| {
+        if let Some(expected) = expected_root {
+            ensure!(
+                expected == root,
+                "these archives don't produce this chain's block 0: their root is {root}, but the \
+                 genesis file's prefilledBlockZeroStateRoot is {expected}"
+            );
         }
-    }
+        block_zero_of(root)
+    })
 }
 
 /// A finalized store's block 0: its root and the hash it is tagged with. It is
@@ -102,7 +86,7 @@ fn finalized_block_zero(store: &HostStore) -> Result<(B256, B256)> {
     let counters = prefill::read(&**store, ReadTarget::Commit(store.head()))
         .map_err(|e| eyre!("read the prefill record: {e:?}"))?
         .ok_or_else(|| eyre!("the store has no prefill record"))?;
-    let commit = CommitId(counters.total + 2);
+    let commit = BlockCommits::after_prefill(counters.total)?.genesis();
     let root = store
         .commit_hash(commit)
         .map_err(|e| eyre!("read block 0's root: {e:?}"))?;
@@ -111,43 +95,6 @@ fn finalized_block_zero(store: &HostStore) -> Result<(B256, B256)> {
         .map_err(|e| eyre!("read block 0's tag: {e:?}"))?
         .ok_or_else(|| eyre!("commit {} has no block 0 tag", commit.0))?;
     Ok((B256::from(root), B256::from(tag)))
-}
-
-fn seal_and_commit(
-    store: &HostStore,
-    branch: arkiv_interfaces::store::BranchId,
-    expected_root: Option<B256>,
-    block_zero_of: impl FnOnce(B256) -> Result<B256>,
-) -> Result<Finalized> {
-    let sealed = store
-        .seal(branch)
-        .map_err(|e| eyre!("seal block 0's commit: {e:?}"))?;
-    let root = B256::from(sealed.state_root);
-    if let Some(expected) = expected_root {
-        ensure!(
-            expected == root,
-            "these archives don't produce this chain's block 0: their root is {root}, but the \
-             genesis file's prefilledBlockZeroStateRoot is {expected}"
-        );
-    }
-    let block_zero = block_zero_of(root)?;
-    let commit = store
-        .commit_tagged(branch, block_zero.0)
-        .map_err(|e| eyre!("commit block 0: {e:?}"))?;
-    // The tag sits outside the root, so committing it cannot have moved it.
-    let committed = store
-        .commit_hash(commit)
-        .map_err(|e| eyre!("read block 0's root: {e:?}"))?;
-    ensure!(
-        committed == root.0,
-        "block 0 committed with root {}, not the sealed {root}",
-        B256::from(committed)
-    );
-    Ok(Finalized {
-        root,
-        block_zero,
-        commit,
-    })
 }
 
 /// The genesis file `genesis` with `config.arkiv.prefilledBlockZeroStateRoot`
@@ -233,7 +180,8 @@ mod tests {
     use super::*;
     use crate::testkit::{ALICE, CHAIN, line, store};
     use crate::{Archive, Prefill, run};
-    use alloy_primitives::{U256, keccak256};
+    use alloy_primitives::U256;
+    use arkiv_interfaces::store::CommitId;
     use arkiv_reth_chainspec::ArkivChainSpec;
     use arkiv_reth_statemanager::{GenesisAccount, check_genesis_root, prepare_genesis};
 
@@ -284,10 +232,11 @@ mod tests {
         (dir, store)
     }
 
-    /// A stand-in for the genesis file's header: any hash that depends on the
-    /// root.
-    fn block_zero(root: B256) -> Result<B256> {
-        Ok(keccak256(root))
+    fn block_zero(root: B256) -> Result<Header> {
+        Ok(Header {
+            state_root: root,
+            ..Default::default()
+        })
     }
 
     /// After finalizing, the node starts on the store: block 0 is the tagged
@@ -299,7 +248,10 @@ mod tests {
         let head = store.head();
         let finalized = finalize(&store, GENESIS, None, block_zero).unwrap();
         assert_eq!(finalized.commit.0, head.0 + 1, "one empty commit on top");
-        assert_eq!(finalized.block_zero, keccak256(finalized.root));
+        assert_eq!(
+            finalized.block_zero,
+            block_zero(finalized.root).unwrap().hash_slow()
+        );
         assert_eq!(
             store.commit_by_tag(finalized.block_zero.0).unwrap(),
             Some(finalized.commit)
@@ -309,10 +261,59 @@ mod tests {
             StoreState::ArkivInitialized
         );
         assert_eq!(
-            prepare_genesis(&store, finalized.block_zero.0, Some(GENESIS), alice()).unwrap(),
-            None
+            prepare_genesis(
+                &store,
+                &block_zero(finalized.root).unwrap(),
+                Some(GENESIS),
+                alice()
+            )
+            .unwrap()
+            .commit(0),
+            Some(CommitId(4))
         );
         check_genesis_root(&store, finalized.block_zero.0, finalized.root.0).unwrap();
+    }
+
+    #[test]
+    fn two_archives_put_block_one_at_ordinal_one_and_commit_five() {
+        use arkiv_interfaces::store::SegmentAddress;
+        use arkiv_reth_statemanager::{BlockSeals, ExecutionKey, segments};
+        let (_dir, store) = prefilled(2, 2);
+        let finalized = finalize(&store, GENESIS, None, block_zero).unwrap();
+        let genesis = block_zero(finalized.root).unwrap();
+        let commits = prepare_genesis(&store, &genesis, Some(GENESIS), alice()).unwrap();
+        let seals = BlockSeals::new(commits);
+        let branch = OwnedBranch::begin(&store).unwrap();
+        let sealed = seals
+            .seal(ExecutionKey::new(1, vec![]), branch, None)
+            .unwrap();
+        let header = Header {
+            number: 1,
+            parent_hash: finalized.block_zero,
+            state_root: sealed.state_root.into(),
+            ..Default::default()
+        };
+        let hash = header.hash_slow();
+        let rows = segments::rows_for_block(&header, &[], &[], &[], hash).unwrap();
+        assert_eq!(
+            seals
+                .adopt(&store, 1, hash.0, sealed.state_root, &rows)
+                .unwrap(),
+            Some(CommitId(5))
+        );
+        let reopened = prepare_genesis(&store, &genesis, Some(GENESIS), alice()).unwrap();
+        assert_eq!(reopened.head_header(&store).unwrap(), header);
+        for (number, block) in [(0, genesis), (1, header)] {
+            let row = store
+                .segment_get(segments::BLOCKS, SegmentAddress::Ordinal(number))
+                .unwrap()
+                .unwrap();
+            assert_eq!(segments::decode_block(&row).unwrap().header, block);
+            assert_eq!(
+                reopened.by_hash(&store, block.hash_slow().0).unwrap(),
+                Some(CommitId(4 + number))
+            );
+        }
     }
 
     /// An audit run with the published root gets the same block 0; one whose

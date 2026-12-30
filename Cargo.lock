@@ -1549,6 +1549,7 @@ version = "1.1.2"
 name = "arkiv-prefill"
 version = "1.1.2"
 dependencies = [
+ "alloy-consensus",
  "alloy-primitives",
  "arkiv-bindings",
  "arkiv-golemdb",
@@ -1644,6 +1645,7 @@ dependencies = [
 name = "arkiv-reth-executor"
 version = "1.1.2"
 dependencies = [
+ "alloy-consensus",
  "alloy-evm",
  "alloy-primitives",
  "alloy-sol-types",

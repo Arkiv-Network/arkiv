@@ -201,17 +201,9 @@ wrote config.arkiv.prefilledBlockZeroStateRoot = 0xd700bb5e…484c into genesis.
 Start the chain with: arkiv-reth node --chain genesis.json
 ```
 
-A normal chain computes block 0's state root from the accounts in `alloc`. A prefilled chain cannot do that, because most of its data is in the archives. So finalizing adds one more, empty commit, reads GolemDB's state root, and writes that root into the genesis file. Block 0's header is then built from the genesis file, including that root, and block 0's hash is attached to the commit as its tag.
+An ordinary chain computes block 0's state root from `alloc`. A prefilled chain also includes the archived data. After importing N archives, finalization seals commit `N + 2` without changing state. It builds the genesis header with that root and appends the header and an empty transaction list at ordinal 0 of `blocks`, keyed by the genesis hash.
 
-This may look circular, since the tag depends on the root. It works because tags are stored outside the data the root covers, so adding the tag does not change the root.
-
-```mermaid
-flowchart LR
-  A[seal the empty commit] --> B[root 0xd700…]
-  B --> C[genesis.json gets<br/>prefilledBlockZeroStateRoot]
-  C --> D[block 0 header → hash 0x5a79…]
-  D --> E[commit, tagged 0x5a79…<br/>the root does not change]
-```
+The row and the commit tag sit outside the state root. They become visible together when the branch commits. Finalization then writes the root to `genesis.json`. Block 1 will occupy ordinal 1 in commit `N + 3`.
 
 ### Where to find block 0's hash
 
@@ -238,17 +230,14 @@ Block 0's state root is the one value that ties everything together. The genesis
 
 ### How it is built
 
-The root is GolemDB's state root, a single hash over everything the store holds. It grows commit by commit:
+The state root covers the allocation, the prefill record and the imported data.
 
-```mermaid
-flowchart TD
-  C0["commit 0: GolemDB is created<br/>with the genesis file's settings"] --> C1
-  C1["commit 1: the alloc accounts, and the prefill record<br/>(how many archives, how many are in, the genesis file's hash)"] --> CA
-  CA["commits 2 … N+1: one per archive<br/>the record's count goes up by one each time"] --> CB
-  CB["commit N+2: empty<br/>its root is block 0's root"] --> F
-  F["--finalize writes the root into genesis.json,<br/>builds block 0's header and tags the commit with its hash"] --> S
-  S["node start: the store's block 0 must have<br/>the root the genesis file names"]
-```
+| Commit | Contents |
+| --- | --- |
+| 0 | GolemDB settings |
+| 1 | Allocation and initial prefill record |
+| 2 through N + 1 | One archive per commit and an updated archive count |
+| N + 2 | Block 0, with the sealed root and the keyed genesis row |
 
 Because the prefill record is part of the state, the root covers more than the entities. It also covers the alloc accounts, the number of archives, and the hash of the genesis file the prefill started with. Block 0's hash is then computed from the header, which holds the root and the rest of the genesis file's fields.
 
