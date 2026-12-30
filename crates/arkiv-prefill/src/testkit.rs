@@ -19,7 +19,13 @@ fn config() -> arkiv_golemdb::GolemDbConfig {
     arkiv_golemdb::GolemDbConfig {
         genesis: spec.golemdb().unwrap().clone(),
         host_schemas: vec![arkiv_reth_chainspec::host_metering_schema()],
-        segments: vec![],
+        segments: arkiv_reth_statemanager::segments::ALL
+            .iter()
+            .map(|&(name, columns)| arkiv_golemdb::SegmentSpec {
+                name: name.to_owned(),
+                columns,
+            })
+            .collect(),
     }
 }
 

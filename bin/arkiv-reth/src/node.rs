@@ -304,9 +304,10 @@ impl<V> ArkivEngineValidator<V> {
 
     fn try_save_parent(&self, parent: B256, ctx: &TreeCtx<'_, EthPrimitives>) -> eyre::Result<()> {
         let saved = self
-            .store
-            .commit_by_tag(parent.0)
-            .map_err(|error| eyre::eyre!("commit_by_tag: {error:?}"))?;
+            .seals
+            .commits()
+            .by_hash(&self.store, parent.0)
+            .map_err(|error| eyre::eyre!("read saved parent: {error:?}"))?;
         let executed = ctx.state().tree_state().executed_block_by_hash(parent);
         let (None, Some(executed)) = (saved, executed) else {
             return Ok(());

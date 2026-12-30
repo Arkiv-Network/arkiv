@@ -220,10 +220,9 @@ impl PrefillCommand {
         let mut with_root = None;
         let finalized = finalize(store, spec.prefill_genesis_hash().0, published, |root| {
             let text = set_prefilled_root(text, root)?;
-            // Block 0's hash exactly as the node computes it from the file.
-            let hash = NodeChainSpecParser::parse(&text)?.genesis_hash();
+            let header = NodeChainSpecParser::parse(&text)?.genesis_header().clone();
             with_root = Some(text);
-            Ok(hash)
+            Ok(header)
         })?;
         writeln!(
             out,
@@ -291,7 +290,7 @@ fn replace(path: &Path, text: &str) -> eyre::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arkiv_reth_statemanager::{check_genesis_root, prepare_genesis};
+    use arkiv_reth_statemanager::prepare_genesis;
 
     const ALICE: &str = "0x1111111111111111111111111111111111111111";
 
@@ -364,7 +363,7 @@ mod tests {
 
     /// Prefill, finalize, and the node accepts the store under the genesis
     /// file the finalize wrote: block 0's hash, as the node computes it from
-    /// that file, tags the store's block 0, whose root the file carries.
+    /// that file, identifies the store's block 0, whose root the file carries.
     #[test]
     fn prefill_then_finalize_gives_a_store_the_node_starts_on() {
         let setup = Setup::new();
@@ -396,11 +395,18 @@ mod tests {
         assert_eq!(node.genesis_header().state_root, root);
         let store = crate::open_store(&node, Some(setup.path("golemdb").into_os_string())).unwrap();
         let block_zero = node.genesis_hash().0;
+        let commits = prepare_genesis(
+            &store,
+            node.genesis_header(),
+            Some(node.prefill_genesis_hash().0),
+            [],
+        )
+        .unwrap();
+        assert_eq!(commits.commit(0), Some(store.head()));
         assert_eq!(
-            prepare_genesis(&store, block_zero, Some(node.prefill_genesis_hash().0), []).unwrap(),
-            None
+            commits.genesis_header(&store).unwrap().hash_slow().0,
+            block_zero
         );
-        check_genesis_root(&store, block_zero, root.0).unwrap();
     }
 
     /// Run again after it finished, the prefill writes nothing more; finalized,
@@ -523,16 +529,14 @@ mod tests {
         let node = NodeChainSpecParser::parse(&setup.genesis()).unwrap();
         assert_ne!(node.genesis_hash(), old);
         let store = crate::open_store(&node, Some(setup.path("fresh").into_os_string())).unwrap();
-        assert_eq!(
-            prepare_genesis(
-                &store,
-                node.genesis_hash().0,
-                Some(node.prefill_genesis_hash().0),
-                []
-            )
-            .unwrap(),
-            None
-        );
+        let commits = prepare_genesis(
+            &store,
+            node.genesis_header(),
+            Some(node.prefill_genesis_hash().0),
+            [],
+        )
+        .unwrap();
+        assert_eq!(commits.commit(0), Some(store.head()));
     }
 
     /// The genesis file is replaced whole: nothing is left beside it.

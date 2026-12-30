@@ -12,7 +12,7 @@
 //!
 //! [`host_manager`] composes the two and opens the store branch an execution
 //! runs on. [`GolemAccounts`] is the read side, for the state provider, and
-//! [`seed_genesis`] puts the chain's allocation in the store to begin with.
+//! [`prepare_genesis`] puts the chain's allocation in the store to begin with.
 //!
 //! [`EvmState`]: reth_ethereum::evm::revm::state::EvmState
 
@@ -30,12 +30,11 @@ mod testkit;
 pub use accounts::{BalanceAccess, NonceAccess};
 pub use branch::OwnedBranch;
 pub use genesis::{
-    GenesisAccount, StoreState, check_genesis_root, classify, prepare_genesis, seed_genesis,
-    write_alloc,
+    BlockCommits, GenesisAccount, GenesisCommit, StoreState, classify, prepare_genesis, write_alloc,
 };
 pub use host::{
     BlockSeals, CommitWaitError, ExecutionKey, HostError, HostStateView, HostStore, host_manager,
 };
 pub use overlay::WriteOverlay;
 pub use provider::{AccountReadError, GolemAccounts, StoredAccount};
-pub use segments::{BLOCKS, RECEIPTS, SegmentWrite, TRANSACTIONS};
+pub use segments::{HEADERS, RECEIPTS, SegmentWrite, TRANSACTIONS};

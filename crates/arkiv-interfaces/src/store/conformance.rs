@@ -89,12 +89,12 @@ pub fn run_part_one<S: StoreExt>(store_generator: &dyn Fn() -> S) {
     query_offset_and_limit_take_a_window(store_generator);
     commit_applies_every_record_or_none(store_generator);
 
-    // The `StoreExt` extensions: additions to `golem-db-api.md`, not part of it.
-    commits_are_resolvable_by_their_committag(store_generator);
-    a_commits_tag_is_readable_from_the_commit(store_generator);
-    an_untagged_commit_has_no_tag(store_generator);
-
-    // Segments: specified upstream, and `NotImplemented` by default in the trait.
+    // Immutable segment ordinals, row contents and keys.
+    range_of_reports_what_one_commit_appended(store_generator);
+    an_untouched_segment_is_empty_not_an_error(store_generator);
+    a_row_needs_no_key(store_generator);
+    a_name_resolves_to_the_ordinal_it_was_appended_at(store_generator);
+    an_empty_range_still_says_where_the_commit_stood(store_generator);
     appending_before_seal_is_refused(store_generator);
     an_appended_row_is_invisible_until_commit(store_generator);
     a_committed_row_reads_back_by_ordinal(store_generator);
@@ -137,7 +137,6 @@ pub fn run_part_two<S: StoreExt>(store_generator: &dyn Fn() -> S) {
 
     // `branch_hash`: a constant on GolemDB.
     branch_hash_tracks_content(store_generator);
-    digest_same_on_branch_committal(store_generator);
 
     // A patch that leaves a record with no cells: GolemDB applies it rather
     // than refusing it.
@@ -152,14 +151,6 @@ pub fn run_part_two<S: StoreExt>(store_generator: &dyn Fn() -> S) {
     changeset_report_all_crud_ops(store_generator);
     apply_batch_matches_individual_writes(store_generator);
     batch_ops_and_individual_ops_are_indistinguishable(store_generator);
-
-    // Segments: a commit's range of ordinals (`segment_range_of`) and a row's
-    // ordinal by its key (`segment_ordinal_of`).
-    range_of_reports_what_one_commit_appended(store_generator);
-    an_untouched_segment_is_empty_not_an_error(store_generator);
-    a_row_needs_no_key(store_generator);
-    a_name_resolves_to_the_ordinal_it_was_appended_at(store_generator);
-    an_empty_range_still_says_where_the_commit_stood(store_generator);
 }
 
 // ---------------------------------------------------------------------------
@@ -252,8 +243,7 @@ fn sorted_by_n(filter: Filter, direction: SortDirection) -> Query {
 /// The digest of committed state, using only [`Store`].
 ///
 /// A fresh branch over head has staged nothing, so its digest *is* the
-/// committed one — which is how the atomicity assertions observe the digest
-/// without needing [`StoreExt::commit_hash`].
+/// committed one, which the atomicity assertions observe.
 fn committed_digest<S: Store>(store: &mut S) -> [u8; 32] {
     let probe = store.begin(None).expect("open a probe branch");
     let digest = store.branch_hash(probe).expect("read its digest");
@@ -2197,85 +2187,6 @@ fn failed_commit_writes_no_changeset<S: StoreExt>(store_generator: &dyn Fn() -> 
 // ---------------------------------------------------------------------------
 // extensions
 // ---------------------------------------------------------------------------
-
-/// A commit's host tag — for Arkiv, the block hash — resolves back to it, and
-/// an unknown tag resolves to nothing.
-fn commits_are_resolvable_by_their_committag<S: StoreExt>(store_generator: &dyn Fn() -> S) {
-    let mut store = store_generator();
-    let branch = store.begin(None).unwrap();
-    create_record(
-        &mut store,
-        branch,
-        record_key(1),
-        &[("n", u64_attribute(1))],
-    );
-
-    let tag = [0xAB; 32];
-    let committed = store.commit_tagged(branch, tag).unwrap();
-
-    assert_eq!(store.commit_by_tag(tag).unwrap(), Some(committed));
-    assert_eq!(store.commit_by_tag([0x00; 32]).unwrap(), None);
-}
-
-/// The tag reads back from the commit, not just the commit from the tag.
-///
-/// reth needs both directions: `commit_by_tag` answers `state_by_block_hash`,
-/// and this answers `block_hash(number)`, which every provider must implement.
-fn a_commits_tag_is_readable_from_the_commit<S: StoreExt>(store_generator: &dyn Fn() -> S) {
-    let mut store = store_generator();
-    let branch = store.begin(None).unwrap();
-    create_record(
-        &mut store,
-        branch,
-        record_key(1),
-        &[("n", u64_attribute(1))],
-    );
-
-    let tag = [0xCD; 32];
-    let committed = store.commit_tagged(branch, tag).unwrap();
-
-    assert_eq!(store.tag_of(committed).unwrap(), Some(tag));
-    // And the two directions agree.
-    assert_eq!(store.commit_by_tag(tag).unwrap(), Some(committed));
-}
-
-/// A commit made without a tag has none — absent, not a zero tag. Reporting
-/// `[0u8; 32]` would be a block hash that no block has.
-fn an_untagged_commit_has_no_tag<S: StoreExt>(store_generator: &dyn Fn() -> S) {
-    let mut store = store_generator();
-    let branch = store.begin(None).unwrap();
-    create_record(
-        &mut store,
-        branch,
-        record_key(1),
-        &[("n", u64_attribute(1))],
-    );
-
-    let committed = store.commit(branch).unwrap();
-    assert_eq!(store.tag_of(committed).unwrap(), None);
-}
-
-/// A commit's digest is the digest its branch carried at commit time, still
-/// readable after the branch handle is gone.
-fn digest_same_on_branch_committal<S: StoreExt>(store_generator: &dyn Fn() -> S) {
-    let mut store = store_generator();
-    let branch = store.begin(None).unwrap();
-    create_record(
-        &mut store,
-        branch,
-        record_key(1),
-        &[("n", u64_attribute(1))],
-    );
-
-    let at_commit_time = store.branch_hash(branch).unwrap();
-    let committed = store.commit(branch).unwrap();
-
-    assert_eq!(
-        store.commit_hash(committed).unwrap(),
-        at_commit_time,
-        "a commit's digest is the digest its branch had at commit time"
-    );
-}
 
 /// Changesets report all three shapes — creation, mutation, deletion — as
 /// before/after pairs, which is what pool maintenance and unwind both read.

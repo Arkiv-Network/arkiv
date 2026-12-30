@@ -29,6 +29,7 @@ eyre.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+alloy-consensus.workspace = true
 # Read back the metrics a saved block records.
 metrics.workspace = true
 metrics-util.workspace = true

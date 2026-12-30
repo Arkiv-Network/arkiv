@@ -1,139 +1,45 @@
-//! The `blocks` segment by height.
-//!
-//! One row is appended per committed block and ordinals are dense, so a height
-//! is `base + ordinal`, where `base` is the number of the segment's first
-//! block. It is not necessarily genesis or one: a node that began appending
-//! partway through a chain has its own first block at ordinal 0.
+//! One permanent header per height from genesis.
 
 use alloy_primitives::BlockNumber;
-use arkiv_interfaces::store::{SegmentAddress, SegmentOrdinal, SegmentRow, StoreError};
+use arkiv_interfaces::store::{SegmentAddress, SegmentRow};
 use arkiv_reth_statemanager::{HostStore, segments};
 use reth_storage_errors::provider::{ProviderError, ProviderResult};
-use std::sync::OnceLock;
 
-/// The `blocks` row at `ordinal`, or `None` if the store has none there: past
-/// the end of the segment, or older than the store keeps.
 pub(crate) fn block_row(
     store: &HostStore,
-    ordinal: SegmentOrdinal,
+    number: BlockNumber,
 ) -> ProviderResult<Option<SegmentRow>> {
-    Ok(match read(store, ordinal)? {
-        Row::Kept(row) => Some(row),
-        Row::Pruned | Row::PastEnd => None,
-    })
-}
-
-/// The number of the segment's first block, read once into `cache`.
-///
-/// Row 0 holds it until pruning drops that row; then the oldest row kept
-/// does, less its ordinal. The base cannot change, because a row provably
-/// cannot move: appends require a sealed branch. An empty segment answers
-/// `None` and is not cached, so the first block to arrive sets the base.
-pub(crate) fn blocks_base(
-    store: &HostStore,
-    cache: &OnceLock<BlockNumber>,
-    number_of: impl Fn(&SegmentRow) -> ProviderResult<BlockNumber>,
-) -> ProviderResult<Option<BlockNumber>> {
-    if let Some(base) = cache.get() {
-        return Ok(Some(*base));
-    }
-    let Some((ordinal, row)) = oldest_kept(store)? else {
-        return Ok(None);
-    };
-    let number = number_of(&row)?;
-    let base = number.checked_sub(ordinal).ok_or_else(|| {
-        failure(format!(
-            "blocks row #{ordinal} holds block {number}, below the ordinal"
-        ))
-    })?;
-    let _ = cache.set(base);
-    Ok(Some(base))
-}
-
-/// The oldest `blocks` row the store keeps, with its ordinal.
-///
-/// Rows are pruned below some ordinal and kept from it on, so it is found by
-/// galloping to an ordinal that is not pruned and bisecting below it: a few
-/// dozen reads, once per process.
-///
-/// ToDo: The current implementation is inefficient, this can be replaced with a direct call
-/// to GolemDB's API once https://github.com/Arkiv-Network/golemdb/issues/239 is implemented.
-fn oldest_kept(store: &HostStore) -> ProviderResult<Option<(SegmentOrdinal, SegmentRow)>> {
-    let mut found = read(store, 0)?;
-    if !matches!(found, Row::Pruned) {
-        return Ok(kept_at(0, found));
-    }
-    // `low` is pruned, and `high`, once the gallop stops, is not.
-    let mut low = 0;
-    let mut high = 1;
-    loop {
-        found = read(store, high)?;
-        if !matches!(found, Row::Pruned) {
-            break;
-        }
-        low = high;
-        high = high
-            .checked_mul(2)
-            .ok_or_else(|| failure("every blocks row is pruned".to_owned()))?;
-    }
-    while high - low > 1 {
-        let middle = low + (high - low) / 2;
-        match read(store, middle)? {
-            Row::Pruned => low = middle,
-            row => {
-                high = middle;
-                found = row;
-            }
-        }
-    }
-    Ok(kept_at(high, found))
-}
-
-fn kept_at(ordinal: SegmentOrdinal, row: Row) -> Option<(SegmentOrdinal, SegmentRow)> {
-    match row {
-        Row::Kept(row) => Some((ordinal, row)),
-        Row::Pruned | Row::PastEnd => None,
+    match store.segment_get(segments::HEADERS, SegmentAddress::Ordinal(number)) {
+        Ok(row) => Ok(row),
+        Err(e) => Err(ProviderError::other(std::io::Error::other(format!(
+            "read headers[{number}]: {e:?}"
+        )))),
     }
 }
 
-/// What the store holds at one ordinal of the segment.
-enum Row {
-    Kept(SegmentRow),
-    /// Older than the store keeps.
-    Pruned,
-    PastEnd,
-}
-
-fn read(store: &HostStore, ordinal: SegmentOrdinal) -> ProviderResult<Row> {
-    match store.segment_get(segments::BLOCKS, SegmentAddress::Ordinal(ordinal)) {
-        Ok(Some(row)) => Ok(Row::Kept(row)),
-        Ok(None) => Ok(Row::PastEnd),
-        Err(StoreError::Pruned) => Ok(Row::Pruned),
-        Err(e) => Err(failure(format!(
-            "golemdb segment_get(blocks, #{ordinal}): {e:?}"
-        ))),
+pub(crate) fn check_number(number: BlockNumber, actual: BlockNumber) -> ProviderResult<()> {
+    if actual != number {
+        return Err(ProviderError::other(std::io::Error::other(format!(
+            "headers[{number}] contains block {actual}"
+        ))));
     }
-}
-
-fn failure(message: String) -> ProviderError {
-    ProviderError::other(std::io::Error::other(message))
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_consensus::{Header, SignableTransaction, TxLegacy, TxType};
+    use alloy_primitives::{Address, Signature, U256};
     use arkiv_interfaces::entity_records::{MAX_RECORD_CELLS, MAX_RECORD_INDEXED_CELLS};
+    use arkiv_interfaces::store::CommitId;
+    use arkiv_reth_statemanager::{BlockSeals, ExecutionKey, OwnedBranch, prepare_genesis};
+    use reth_ethereum::{Receipt, TransactionSigned};
+    use reth_provider::BlockHashReader;
     use std::sync::Arc;
     use tempfile::TempDir;
 
-    /// A store keeping `window` commits besides the head, or every commit,
-    /// whose `blocks` rows hold blocks `first..first + count`, one a commit.
-    fn store_with_blocks(
-        dir: &TempDir,
-        window: Option<u64>,
-        first: BlockNumber,
-        count: u64,
-    ) -> HostStore {
+    fn open(dir: &TempDir, window: u64) -> HostStore {
         let config = arkiv_golemdb::GolemDbConfig {
             host_schemas: vec![],
             genesis: arkiv_golemdb::Genesis::new(
@@ -151,66 +57,249 @@ mod tests {
                 None,
                 arkiv_golemdb::PricingConfig::zero(),
             ),
-            segments: vec![arkiv_golemdb::SegmentSpec {
-                name: segments::BLOCKS.to_owned(),
-                columns: 2,
-            }],
+            segments: segments::ALL
+                .iter()
+                .map(|&(name, columns)| arkiv_golemdb::SegmentSpec {
+                    name: name.to_owned(),
+                    columns,
+                })
+                .collect(),
         };
-        let pruning = window.map(arkiv_golemdb::PruningConfig::new);
-        let store: HostStore =
-            Arc::new(arkiv_golemdb::GolemDbStore::open(dir.path(), &config, pruning).unwrap());
-        for number in first..first + count {
-            let branch = store.begin(None).unwrap();
-            store.seal(branch).unwrap();
-            let row = vec![number.to_be_bytes().to_vec(), Vec::new()];
-            store
-                .segment_append(branch, segments::BLOCKS, None, row)
-                .unwrap();
-            store.commit(branch).unwrap();
+        let pruning = Some(
+            arkiv_golemdb::PruningConfig::new(window)
+                .with_segment_retention(segments::HEADERS, arkiv_golemdb::SegmentRetention::All),
+        );
+        Arc::new(arkiv_golemdb::GolemDbStore::open(dir.path(), &config, pruning).unwrap())
+    }
+
+    fn initialize(store: &HostStore) -> Header {
+        let branch = OwnedBranch::begin(store).unwrap();
+        let header = Header {
+            state_root: branch.seal().unwrap().state_root.into(),
+            ..Default::default()
+        };
+        drop(branch);
+        prepare_genesis(store, &header, None, []).unwrap();
+        header
+    }
+
+    fn append(store: &HostStore, height: u64) -> Header {
+        append_with_transactions(store, height, &[])
+    }
+
+    fn append_with_transactions(
+        store: &HostStore,
+        height: u64,
+        transactions: &[TransactionSigned],
+    ) -> Header {
+        let seals = BlockSeals::default();
+        let parent = seals.commits().head_header(store).unwrap();
+        let branch = OwnedBranch::begin(store).unwrap();
+        let sealed = seals
+            .seal(ExecutionKey::new(height, vec![]), branch, None)
+            .unwrap();
+        let header = Header {
+            number: height,
+            parent_hash: parent.hash_slow(),
+            transactions_root: alloy_consensus::proofs::calculate_transaction_root(transactions),
+            state_root: sealed.state_root.into(),
+            ..Default::default()
+        };
+        let hash = header.hash_slow();
+        let senders = vec![Address::repeat_byte(3); transactions.len()];
+        let receipts: Vec<_> = (1..=transactions.len())
+            .map(|n| Receipt {
+                tx_type: TxType::Legacy,
+                success: true,
+                cumulative_gas_used: n as u64 * 21_000,
+                logs: vec![],
+            })
+            .collect();
+        let rows =
+            segments::rows_for_block(&header, transactions, &senders, &receipts, hash).unwrap();
+        let commit = seals
+            .adopt(store, height, hash.0, sealed.state_root, &rows)
+            .unwrap();
+        assert_eq!(commit, Some(CommitId(height + 1)));
+        header
+    }
+
+    type TestNode = reth_node_types::NodeTypesWithDBAdapter<
+        reth_node_ethereum::EthereumNode,
+        Arc<reth_ethereum::provider::db::DatabaseEnv>,
+    >;
+
+    /// An empty Reth database ensures every canonical answer comes from GolemDB.
+    fn provider(dir: &TempDir, store: HostStore) -> crate::ArkivProvider<TestNode> {
+        use reth_ethereum::provider::db;
+        use reth_provider::providers::{
+            BlockchainProvider, RocksDBBuilder, StaticFileProviderBuilder,
+        };
+        let files = dir.path().join("static_files");
+        std::fs::create_dir_all(&files).unwrap();
+        let factory = reth_provider::ProviderFactory::new(
+            Arc::new(db::init_db(dir.path().join("reth"), Default::default()).unwrap()),
+            reth_chainspec::MAINNET.clone(),
+            StaticFileProviderBuilder::read_write(files)
+                .build()
+                .unwrap(),
+            RocksDBBuilder::new(dir.path().join("rocks"))
+                .with_default_tables()
+                .build()
+                .unwrap(),
+            reth_ethereum::tasks::Runtime::test(),
+        )
+        .unwrap();
+        let seals = Arc::new(BlockSeals::default());
+        let latest = reth_primitives_traits::SealedHeader::seal_slow(
+            seals.commits().head_header(&store).unwrap(),
+        );
+        let inner = BlockchainProvider::with_latest(factory, latest).unwrap();
+        crate::ArkivProvider::new(inner, store, seals)
+    }
+
+    #[test]
+    fn provider_reconstructs_bodies_and_transaction_indices_after_restart() {
+        use reth_provider::{BlockNumReader, BlockReader, ReceiptProvider, TransactionsProvider};
+        use reth_storage_api::BlockBodyIndicesProvider;
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir, 1);
+        let genesis = initialize(&store);
+        let txs: Vec<_> = (0..5)
+            .map(|nonce| {
+                let tx = TxLegacy {
+                    nonce,
+                    gas_price: 1,
+                    gas_limit: 21_000,
+                    ..Default::default()
+                };
+                TransactionSigned::from(tx.into_signed(Signature::new(
+                    U256::from(1),
+                    U256::from(1),
+                    false,
+                )))
+            })
+            .collect();
+        append_with_transactions(&store, 1, &txs[..3]);
+        let header = append_with_transactions(&store, 2, &txs[3..]);
+        let hash = header.hash_slow();
+        append(&store, 3);
+        drop(store);
+
+        let store = open(&dir, 1);
+        prepare_genesis(&store, &genesis, None, []).unwrap();
+        let provider = provider(&dir, store);
+        assert!(provider.transactions_by_block(1.into()).is_err());
+        assert!(provider.receipts_by_block(1.into()).is_err());
+        assert!(provider.block_body_indices(0).is_err());
+        assert_eq!(provider.block_hash(0).unwrap(), Some(genesis.hash_slow()));
+        assert_eq!(provider.block_number(hash).unwrap(), Some(2));
+        assert_eq!(provider.block_number(genesis.hash_slow()).unwrap(), Some(0));
+        assert!(provider.block(1.into()).is_err());
+        assert_eq!(provider.block(2.into()).unwrap().unwrap().header, header);
+        assert!(
+            provider
+                .block(3.into())
+                .unwrap()
+                .unwrap()
+                .body
+                .transactions
+                .is_empty()
+        );
+        let indices = provider.block_body_indices(2).unwrap().unwrap();
+        assert_eq!((indices.first_tx_num, indices.tx_count), (3, 2));
+        let empty = provider.block_body_indices(3).unwrap().unwrap();
+        assert_eq!((empty.first_tx_num, empty.tx_count), (5, 0));
+        assert_eq!(
+            provider.transactions_by_block(3.into()).unwrap(),
+            Some(vec![])
+        );
+        assert_eq!(provider.receipts_by_block(3.into()).unwrap(), Some(vec![]));
+        let recovered = provider
+            .recovered_block(hash.into(), Default::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.senders(), &[Address::repeat_byte(3); 2]);
+        assert_eq!(
+            provider.transactions_by_block(2.into()).unwrap().unwrap(),
+            txs[3..]
+        );
+        let receipts = provider.receipts_by_block(hash.into()).unwrap().unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(receipts[1].cumulative_gas_used, 42_000);
+        let last = *txs[4].hash();
+        assert_eq!(provider.transaction_id(last).unwrap(), Some(4));
+        assert_eq!(provider.block_by_transaction_id(4).unwrap(), Some(2));
+        let (transaction, meta) = provider
+            .transaction_by_hash_with_meta(last)
+            .unwrap()
+            .unwrap();
+        assert_eq!(transaction, txs[4]);
+        assert_eq!(
+            (meta.block_hash, meta.block_number, meta.index),
+            (hash, 2, 1)
+        );
+    }
+
+    #[test]
+    fn a_restarted_node_continues_at_the_next_ordinal() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir, 4);
+        let genesis = initialize(&store);
+        let first = append(&store, 1);
+        drop(store);
+        let store = open(&dir, 4);
+        let commits = prepare_genesis(&store, &genesis, None, []).unwrap();
+        assert_eq!(commits.head_header(&store).unwrap(), first);
+        let second = append(&store, 2);
+        let state = crate::ArkivStateProvider::latest(
+            store.clone(),
+            crate::GolemAccounts::new(store.clone(), store.head()),
+        );
+        for header in [genesis, first, second] {
+            assert_eq!(
+                state.block_hash(header.number).unwrap(),
+                Some(header.hash_slow())
+            );
+            let row = block_row(&store, header.number).unwrap().unwrap();
+            assert_eq!(segments::decode_header(&row).unwrap(), header);
+            assert_eq!(
+                commits.by_hash(&store, header.hash_slow().0).unwrap(),
+                commits.commit(header.number)
+            );
         }
-        store
-    }
-
-    /// The block number the test rows carry.
-    fn number_of(row: &SegmentRow) -> ProviderResult<BlockNumber> {
-        let bytes = row[0].as_slice().try_into().expect("eight bytes");
-        Ok(BlockNumber::from_be_bytes(bytes))
-    }
-
-    fn base(store: &HostStore) -> Option<BlockNumber> {
-        blocks_base(store, &OnceLock::new(), number_of).unwrap()
     }
 
     #[test]
-    fn the_base_is_the_first_rows_block() {
+    fn a_pruned_node_reopens_and_continues_with_all_headers() {
         let dir = TempDir::new().unwrap();
-        assert_eq!(base(&store_with_blocks(&dir, None, 10, 3)), Some(10));
-    }
-
-    #[test]
-    fn an_empty_segment_has_no_base() {
-        let dir = TempDir::new().unwrap();
-        assert_eq!(base(&store_with_blocks(&dir, None, 10, 0)), None);
-    }
-
-    /// Once pruning drops row 0, the oldest row kept gives the base, at every
-    /// window: the bisection must land on that row, not a neighbour.
-    #[test]
-    fn the_base_outlives_its_row() {
-        for window in [0, 1, 4, 30, 31, 32] {
-            let dir = TempDir::new().unwrap();
-            let store = store_with_blocks(&dir, Some(window), 10, 40);
-            assert_eq!(block_row(&store, 0).unwrap(), None, "window {window}");
-            assert_eq!(base(&store), Some(10), "window {window}");
+        let store = open(&dir, 1);
+        let genesis = initialize(&store);
+        let first = append(&store, 1);
+        let second = append(&store, 2);
+        drop(store);
+        let store = open(&dir, 1);
+        let commits = prepare_genesis(&store, &genesis, None, []).unwrap();
+        assert_eq!(commits.head_header(&store).unwrap(), second);
+        let third = append(&store, 3);
+        assert_eq!(store.head(), CommitId(4));
+        for segment in [segments::TRANSACTIONS, segments::RECEIPTS] {
+            for c in [CommitId(1), CommitId(2)] {
+                assert_eq!(
+                    store.segment_rows_of(segment, c),
+                    Err(arkiv_interfaces::store::StoreError::Pruned)
+                );
+            }
+            assert_eq!(store.segment_rows_of(segment, CommitId(3)), Ok(vec![]));
         }
-    }
-
-    #[test]
-    fn a_pruned_row_and_one_past_the_end_are_both_absent() {
-        let dir = TempDir::new().unwrap();
-        let store = store_with_blocks(&dir, Some(1), 10, 4);
-        assert_eq!(block_row(&store, 1).unwrap(), None);
-        assert!(block_row(&store, 2).unwrap().is_some());
+        for header in [genesis, first, second, third] {
+            let row = block_row(&store, header.number).unwrap().unwrap();
+            assert_eq!(segments::decode_header(&row).unwrap(), header);
+            assert_eq!(
+                commits.by_hash(&store, header.hash_slow().0).unwrap(),
+                commits.commit(header.number)
+            );
+        }
         assert_eq!(block_row(&store, 4).unwrap(), None);
     }
 }

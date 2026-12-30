@@ -423,14 +423,12 @@ fn no_branch_over_an_older_commit_nor_a_read_outside_history() {
     );
 }
 
-/// History pruned under a window stays gone when the store reopens as an
-/// archive: a read before it is `Pruned` and its commits' tags are unbound,
-/// while the commits the window kept still read and resolve.
+/// Expired history stays pruned when the store reopens as an archive.
 #[test]
 fn pruned_history_stays_gone_reopened_as_an_archive() {
     let dir = TempDir::new().unwrap();
     let store = open_with_window(&dir, 1);
-    let commit = |n: u8| store.commit_tagged(stage(&store, n), [n; 32]).unwrap();
+    let commit = |n: u8| store.commit(stage(&store, n)).unwrap();
     let first = commit(1);
     // GolemDB sweeps a due commit at the latest 50 commits on.
     for n in 2..60 {
@@ -444,11 +442,13 @@ fn pruned_history_stays_gone_reopened_as_an_archive() {
         read(&store, ReadTarget::Commit(first), 1).map(|_| ()),
         Err(StoreError::Pruned)
     );
-    assert_eq!(store.commit_by_tag([1; 32]), Ok(None));
-    assert_eq!(store.tag_of(first), Err(StoreError::Pruned));
+    assert_eq!(
+        store.segment_range_of(SEGMENT, first),
+        Err(StoreError::Pruned)
+    );
 
     assert!(read(&store, ReadTarget::Commit(kept), 60).is_ok());
-    assert_eq!(store.commit_by_tag([60; 32]), Ok(Some(kept)));
+    assert_eq!(store.segment_range_of(SEGMENT, kept), Ok(59..60));
 }
 
 #[test]
@@ -531,14 +531,14 @@ fn roots_do_not_depend_on_a_restart() {
 /// directory it opens.
 const CHILD_DIR: &str = "ARKIV_GOLEMDB_TEST_CHILD_DIR";
 
-/// A child process commits record 1 and a row under a tag, stages record 2
+/// A child process commits record 1 and a row, stages record 2
 /// and another row on a branch it never commits, and is killed while it holds
 /// the store, so no cleanup runs.
 #[test]
 fn a_killed_process_keeps_only_its_commits() {
     if let Some(dir) = std::env::var_os(CHILD_DIR) {
         let store = GolemDbStore::open(dir.as_ref(), &config(), None).unwrap();
-        store.commit_tagged(stage(&store, 1), [1; 32]).unwrap();
+        store.commit(stage(&store, 1)).unwrap();
         stage(&store, 2);
         eprintln!("ready");
         loop {
@@ -586,8 +586,7 @@ fn a_killed_process_keeps_only_its_commits() {
         store.segment_get(SEGMENT, SegmentAddress::Ordinal(1)),
         Ok(None)
     );
-    assert_eq!(store.commit_by_tag([1; 32]), Ok(Some(CommitId(1))));
-    assert_eq!(store.tag_of(CommitId(1)), Ok(Some([1; 32])));
+    assert_eq!(store.segment_range_of(SEGMENT, CommitId(1)), Ok(0..1));
 }
 
 /// Rows staged on a sealed branch appear with its commit, each readable by
@@ -676,7 +675,7 @@ fn a_reused_segment_key_names_the_newest_row() {
 }
 
 /// Outside the history window, a row is `Pruned` by ordinal and absent by
-/// key, and so are a commit's rows and its tag.
+/// key. A range lookup still reports that the commit is pruned.
 #[test]
 fn rows_outside_the_history_window_are_pruned() {
     let dir = TempDir::new().unwrap();
@@ -687,7 +686,7 @@ fn rows_outside_the_history_window_are_pruned() {
         if key.is_some() {
             store.segment_append(branch, SEGMENT, key, row(n)).unwrap();
         }
-        store.commit_tagged(branch, [n; 32]).unwrap()
+        store.commit(branch).unwrap()
     };
     let pruned = commit(1, Some(key));
     let kept = commit(2, None);
@@ -705,9 +704,63 @@ fn rows_outside_the_history_window_are_pruned() {
         store.segment_rows_of(SEGMENT, pruned),
         Err(StoreError::Pruned)
     );
-    assert_eq!(store.commit_by_tag([1; 32]), Ok(None));
+    assert_eq!(store.segment_ordinal_of(SEGMENT, key), Ok(None));
     assert_eq!(store.segment_rows_of(SEGMENT, kept), Ok(vec![row(2)]));
-    assert_eq!(store.commit_by_tag([2; 32]), Ok(Some(kept)));
+    assert_eq!(store.segment_range_of(SEGMENT, kept), Ok(2..3));
+}
+
+/// Empty retained commits preserve the transaction count even when the last
+/// nonempty batch has expired. Ordinals stay global across a restart.
+#[test]
+fn empty_ranges_and_key_lookups_survive_pruning_and_restart() {
+    let dir = TempDir::new().unwrap();
+    let store = open_with_window(&dir, 1);
+    let key = |n: u8| SegmentKey([n; 32]);
+    for range in [0_u64..0, 0..3, 3..5, 5..5, 5..5, 5..7] {
+        let branch = store.begin(None).unwrap();
+        store.seal(branch).unwrap();
+        for n in range.clone() {
+            let k = u8::try_from(n).unwrap();
+            assert_eq!(
+                store.segment_append(branch, SEGMENT, Some(key(k)), row(k)),
+                Ok(n)
+            );
+        }
+        let commit = store.commit(branch).unwrap();
+        assert_eq!(store.segment_range_of(SEGMENT, commit), Ok(range.clone()));
+        let rows = store.segment_rows_of(SEGMENT, commit).unwrap();
+        assert_eq!(rows.len() as u64, range.end - range.start);
+        for (n, value) in range.zip(rows) {
+            assert_eq!(
+                store.segment_get(SEGMENT, SegmentAddress::Ordinal(n)),
+                Ok(Some(value))
+            );
+            assert_eq!(store.segment_ordinal_of(SEGMENT, key(n as u8)), Ok(Some(n)));
+        }
+        if commit == CommitId(5) {
+            assert_eq!(
+                store.segment_range_of(SEGMENT, CommitId(3)),
+                Err(StoreError::Pruned)
+            );
+            assert_eq!(store.segment_range_of(SEGMENT, CommitId(4)), Ok(5..5));
+        }
+    }
+    drop(store);
+    // A wider window cannot restore expired rows, even for an empty commit.
+    let store = open(&dir);
+    assert_eq!(
+        store.segment_range_of(SEGMENT, CommitId(4)),
+        Err(StoreError::Pruned)
+    );
+    assert_eq!(store.segment_range_of(SEGMENT, CommitId(5)), Ok(5..5));
+    assert_eq!(store.segment_range_of(SEGMENT, CommitId(6)), Ok(5..7));
+    assert_eq!(
+        store.segment_range_of(SEGMENT, CommitId(7)),
+        Err(StoreError::NotFound)
+    );
+    assert_eq!(store.segment_ordinal_of(SEGMENT, key(4)), Ok(None));
+    assert_eq!(store.segment_ordinal_of(SEGMENT, key(5)), Ok(Some(5)));
+    assert_eq!(store.segment_ordinal_of(SEGMENT, key(77)), Ok(None));
 }
 
 /// A row goes only to a segment the host declared, with that segment's column
@@ -726,75 +779,6 @@ fn a_row_must_fit_a_declared_segment() {
         store.segment_append(branch, SEGMENT, None, vec![vec![0]]),
         Err(StoreError::InvalidArgument)
     );
-    assert_eq!(
-        store.segment_append(branch, tags::SEGMENT, None, row(0)),
-        Err(StoreError::InvalidArgument)
-    );
-}
-
-/// Every commit keeps its tag, if it has one, and the state root it sealed.
-#[test]
-fn a_commit_keeps_its_tag_and_its_root() {
-    let dir = TempDir::new().unwrap();
-    let store = open(&dir);
-    let commit = |n: u8, tag: Option<[u8; 32]>| {
-        let branch = stage(&store, n);
-        let sealed = store.seal(branch).unwrap();
-        let committed = match tag {
-            Some(tag) => store.commit_tagged(branch, tag),
-            None => store.commit(branch),
-        };
-        assert_eq!(committed, Ok(sealed.commit_nr));
-        sealed
-    };
-    let untagged = commit(1, None);
-    let tagged = commit(2, Some([9; 32]));
-
-    assert_eq!(store.commit_by_tag([9; 32]), Ok(Some(tagged.commit_nr)));
-    assert_eq!(store.tag_of(tagged.commit_nr), Ok(Some([9; 32])));
-    assert_eq!(store.tag_of(untagged.commit_nr), Ok(None));
-    for sealed in [untagged, tagged] {
-        assert_eq!(store.commit_hash(sealed.commit_nr), Ok(sealed.state_root));
-    }
-
-    // Nothing for an unused tag, the empty genesis, or a commit yet to come.
-    assert_eq!(store.commit_by_tag([8; 32]), Ok(None));
-    assert_eq!(store.tag_of(CommitId(0)), Ok(None));
-    assert_eq!(store.tag_of(CommitId(3)), Ok(None));
-    assert_eq!(store.commit_hash(CommitId(0)), Err(StoreError::NotFound));
-}
-
-/// A reused tag names the newest commit. The older commit keeps it, read
-/// from the commit.
-#[test]
-fn a_reused_tag_names_the_newest_commit() {
-    let dir = TempDir::new().unwrap();
-    let store = open(&dir);
-    let first = store.commit_tagged(stage(&store, 1), [9; 32]).unwrap();
-    let second = store.commit_tagged(stage(&store, 2), [9; 32]).unwrap();
-
-    assert_eq!(second, CommitId(first.0 + 1));
-    assert_eq!(store.commit_by_tag([9; 32]), Ok(Some(second)));
-    assert_eq!(store.tag_of(first), Ok(Some([9; 32])));
-    assert_eq!(store.tag_of(second), Ok(Some([9; 32])));
-}
-
-/// Tags and roots are read back from disk after a reopen, both ways.
-#[test]
-fn tags_and_roots_survive_a_reopen() {
-    let dir = TempDir::new().unwrap();
-    let sealed = {
-        let store = open(&dir);
-        let branch = stage(&store, 1);
-        let sealed = store.seal(branch).unwrap();
-        store.commit_tagged(branch, [9; 32]).unwrap();
-        sealed
-    };
-
-    let store = open(&dir);
-    assert_eq!(store.commit_by_tag([9; 32]), Ok(Some(sealed.commit_nr)));
-    assert_eq!(store.tag_of(sealed.commit_nr), Ok(Some([9; 32])));
-    assert_eq!(store.commit_hash(sealed.commit_nr), Ok(sealed.state_root));
 }
 
 /// The adapter names the directory of segment files itself. It must be the one
@@ -831,11 +815,11 @@ fn no_call_needs_a_second_reader_slot() {
 
     commit_block(&store, 1);
     commit_block(&store, 2);
-    let tagged = store.commit_tagged(stage(&store, 3), [9; 32]).unwrap();
-    assert_eq!(store.head(), tagged);
+    let committed = store.commit(stage(&store, 3)).unwrap();
+    assert_eq!(store.head(), committed);
 
     // Reads of committed state.
-    read(&store, ReadTarget::Commit(tagged), 3).unwrap();
+    read(&store, ReadTarget::Commit(committed), 3).unwrap();
     let query = Query {
         filter: n_at_least(0),
         page: Page {
@@ -849,18 +833,20 @@ fn no_call_needs_a_second_reader_slot() {
         3
     );
     assert_eq!(store.count(None, &n_at_least(0), None).unwrap().value, 3);
-    store.pricing_snapshot(tagged).unwrap();
-    assert_eq!(store.segment_rows_of(SEGMENT, tagged), Ok(vec![row(3)]));
+    store.pricing_snapshot(committed).unwrap();
+    assert_eq!(store.segment_rows_of(SEGMENT, committed), Ok(vec![row(3)]));
     assert_eq!(
         store.segment_get(SEGMENT, SegmentAddress::Ordinal(0)),
         Ok(Some(row(3)))
     );
-    assert_eq!(store.commit_by_tag([9; 32]), Ok(Some(tagged)));
-    assert_eq!(store.tag_of(tagged), Ok(Some([9; 32])));
-    store.commit_hash(tagged).unwrap();
+    assert_eq!(store.segment_range_of(SEGMENT, committed), Ok(0..1));
+    assert_eq!(
+        store.segment_ordinal_of(SEGMENT, SegmentKey([9; 32])),
+        Ok(None)
+    );
 
     // A branch's own reads, and its ways back and out.
-    let branch = store.begin(Some(tagged)).unwrap();
+    let branch = store.begin(Some(committed)).unwrap();
     store.checkpoint(branch).unwrap();
     store
         .delete(branch, RecordKey([3; 32]), None, None)
@@ -869,20 +855,6 @@ fn no_call_needs_a_second_reader_slot() {
     store.rollback(branch).unwrap();
     store.branch_info(branch).unwrap();
     store.discard(branch).unwrap();
-}
-
-/// `commit_tags` is the adapter's own, so a host segment of that name is a
-/// duplicate GolemDB refuses at open.
-#[test]
-fn a_host_segment_may_not_be_named_commit_tags() {
-    let dir = TempDir::new().unwrap();
-    let mut config = config();
-    config.segments.push(SegmentSpec {
-        name: tags::SEGMENT.into(),
-        columns: 1,
-    });
-    let error = GolemDbStore::open(dir.path(), &config, None).unwrap_err();
-    assert!(error.to_string().contains("duplicate"), "{error}");
 }
 
 /// The same writes give the same roots in memory as on disk.
@@ -895,94 +867,26 @@ fn a_database_in_memory_has_the_roots_of_one_on_disk() {
         .into_iter()
         .map(|store| {
             let branch = stage(store, 1);
-            let commit = store.commit_tagged(branch, [9; 32]).unwrap();
-            store.commit_hash(commit).unwrap()
+            let sealed = store.seal(branch).unwrap();
+            store.commit(branch).unwrap();
+            sealed.state_root
         })
         .collect();
     assert_eq!(roots[0], roots[1]);
 }
 
-/// Segments are the host's and the adapter's, so a genesis that declares its
-/// own is refused, and nothing is created.
+/// Only the host declares the immutable segments.
 #[test]
 fn a_genesis_with_segments_is_refused() {
     let dir = TempDir::new().unwrap();
     let mut config = config();
     config.genesis.immutable_data = Some(golemdb::ImmutableDataConfig {
         shard_span: SHARD_SPAN,
-        segments: vec![tags::segment()],
+        segments: vec![],
     });
     let error = GolemDbStore::open(dir.path(), &config, None).unwrap_err();
     assert!(matches!(error, OpenError::InvalidConfig(_)), "{error}");
     assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
-}
-
-/// A commit's tag row is found by the commit that published it, not by
-/// position, so a stray second row spoils only that commit's tag.
-#[test]
-fn a_stray_tag_row_spoils_only_its_commit() {
-    let dir = TempDir::new().unwrap();
-    let store = open(&dir);
-    let branch = stage(&store, 1);
-    // What a second, racing commit of the same branch would stage.
-    let stray = TagRow {
-        commit: 1,
-        tag: None,
-        state_root: [0; 32],
-    };
-    store
-        .database
-        .immutable_data_append(branch_id(branch), tags::SEGMENT, None, stray.to_row())
-        .unwrap();
-    let spoiled = store.commit(branch).unwrap();
-    let next = store.commit_tagged(stage(&store, 2), [9; 32]).unwrap();
-
-    assert_eq!(store.tag_of(spoiled), Err(StoreError::Internal));
-    assert_eq!(store.tag_of(next), Ok(Some([9; 32])));
-    assert!(store.commit_hash(next).is_ok());
-}
-
-/// A commit that fails in storage takes its tag row back off: a retry fails
-/// the same way, not on its own leftover row, and the tag stays free.
-#[test]
-fn a_failed_commit_leaves_no_tag_row() {
-    let dir = TempDir::new().unwrap();
-    // Too small for the branch below, so its commit fails as full.
-    let options = golemdb::MdbxOptions {
-        max_map_size: 1024 * 1024,
-        growth_step: 64 * 1024,
-        ..Default::default()
-    };
-    let store = GolemDbStore {
-        _memory_directory: None,
-        database: golemdb::Database::open_with_options(
-            dir.path(),
-            &golemdb::OpenConfig::new(config().full_genesis().unwrap()),
-            options,
-        )
-        .unwrap(),
-    };
-    let branch = store.begin(None).unwrap();
-    for n in 0..10 {
-        let payload = vec![n; 128 * 1024];
-        let cells = vec![("p".into(), field(TypeId::BYTES, &payload))];
-        store
-            .create(branch, RecordKey([n; 32]), cells, None)
-            .unwrap();
-    }
-    assert_eq!(
-        store.commit_tagged(branch, [9; 32]),
-        Err(StoreError::Internal)
-    );
-    assert_eq!(
-        store.commit_tagged(branch, [9; 32]),
-        Err(StoreError::Internal)
-    );
-
-    store.discard(branch).unwrap();
-    let commit = store.commit_tagged(stage(&store, 1), [9; 32]).unwrap();
-    assert_eq!(commit, CommitId(1));
-    assert_eq!(store.tag_of(commit), Ok(Some([9; 32])));
 }
 
 /// A round trip cannot catch a wrong sign flip, because the flip undoes

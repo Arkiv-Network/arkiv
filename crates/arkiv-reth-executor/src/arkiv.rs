@@ -744,7 +744,7 @@ mod tests {
     };
 
     use arkiv_golemdb::{GolemDbConfig, GolemDbStore, PricingConfig};
-    use arkiv_interfaces::store::{RecordKey, Store, StoreExt};
+    use arkiv_interfaces::store::{RecordKey, Store};
 
     type View = GolemStateView<GolemDbStore>;
 
@@ -808,9 +808,7 @@ mod tests {
                     .unwrap();
             }
         }
-        let base = store
-            .commit_tagged(branch, GENESIS.hash)
-            .expect("commit base");
+        let base = store.commit(branch).expect("commit base");
         let branch = store.begin(Some(base)).expect("begin");
         GolemStateView::new(store, branch, base, GENESIS)
     }

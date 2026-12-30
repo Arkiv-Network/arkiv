@@ -4,7 +4,7 @@
 //! ```text
 //! commit 0     GolemDB init                         (written when GolemDB opens)
 //! commit 1     alloc + prefill record (total P)     ← run, on a fresh store
-//! commit 2..   one archive each, tagged with its hash
+//! commit 2..   one archive and its digest each
 //! ```
 //!
 //! [`run`] looks at the store first ([`classify`]). A fresh store starts with
@@ -14,7 +14,7 @@
 //!
 //! - the genesis file still hashes to the recorded `$prefillGenesisHash`;
 //! - the number of archives is still the recorded `$prefillTotal`;
-//! - the last committed archive's tag is still the hash of the archive in that
+//! - the last committed archive's stored digest is still the hash of the archive in that
 //!   place of the list. That catches a list reordered or edited at that place,
 //!   not before it: checking every earlier archive would read them all again.
 //!   An earlier archive moved later is still refused, by its keys already
@@ -28,15 +28,14 @@
 
 use alloy_primitives::B256;
 use arkiv_golemdb_state::prefill;
-use arkiv_interfaces::store::{ReadTarget, Store, StoreExt};
+use arkiv_interfaces::store::{ReadTarget, SegmentAddress, Store};
 use arkiv_reth_statemanager::{GenesisAccount, HostStore, StoreState, classify, write_alloc};
 use eyre::{Result, bail, ensure, eyre};
 
 use crate::{Archive, Written, write_archive};
 
 /// A block 0 hash no chain has. A prefill runs before its chain's block 0
-/// exists, so no commit can be this chain's block 0 yet: one that is tagged as
-/// a block 0 means the store's prefill was already finalized.
+/// exists. Any header already present belongs to a finalized chain.
 pub(crate) const NO_BLOCK_ZERO: [u8; 32] = [0; 32];
 
 /// What a prefill writes.
@@ -177,15 +176,23 @@ fn check(store: &HostStore, prefill: &Prefill, done: u64) -> Result<()> {
     };
     let archive = &prefill.archives[last as usize];
     let expected = archive.hash()?;
-    let tag = store
-        .tag_of(head)
-        .map_err(|e| eyre!("read commit {}'s tag: {e:?}", head.0))?;
+    let row = store
+        .segment_get(
+            arkiv_reth_statemanager::segments::PREFILL_ARCHIVES,
+            SegmentAddress::Ordinal(last),
+        )
+        .map_err(|e| eyre!("read archive digest: {e:?}"))?
+        .ok_or_else(|| eyre!("missing digest for archive {done}"))?;
+    let [digest] = row.as_slice() else {
+        bail!("invalid archive digest row")
+    };
+    let recorded =
+        B256::try_from(digest.as_slice()).map_err(|_| eyre!("invalid archive digest length"))?;
     ensure!(
-        tag == Some(expected.0),
-        "commit {} holds an archive hashing to {}, but archive {} of the list, {}, hashes to \
+        recorded == expected,
+        "commit {} holds an archive hashing to {recorded}, but archive {} of the list, {}, hashes to \
          {expected}: the list changed since this prefill started",
         head.0,
-        tag.map_or_else(|| "nothing".to_owned(), |tag| B256::from(tag).to_string()),
         done,
         archive.index().display()
     );
@@ -241,7 +248,11 @@ mod tests {
     }
 
     fn root(store: &HostStore) -> [u8; 32] {
-        store.commit_hash(store.head()).unwrap()
+        arkiv_reth_statemanager::OwnedBranch::begin(store)
+            .unwrap()
+            .seal()
+            .unwrap()
+            .state_root
     }
 
     /// A clean run on a fresh store: every archive in, ready to finalize.
@@ -410,7 +421,16 @@ mod tests {
         let archives = archives(dir.path());
         let alloc = alice();
         let store = store();
-        arkiv_reth_statemanager::seed_genesis(&store, [0xb0; 32], alloc.iter().copied()).unwrap();
+        let branch = arkiv_reth_statemanager::OwnedBranch::begin(&store).unwrap();
+        arkiv_reth_statemanager::write_alloc(&store, branch.id(), alloc.iter().copied()).unwrap();
+        arkiv_reth_statemanager::BlockCommits::default()
+            .commit_genesis(branch, |root| {
+                Ok(alloy_consensus::Header {
+                    state_root: root,
+                    ..Default::default()
+                })
+            })
+            .unwrap();
         let error = refused(&store, &plan(&alloc, &archives));
         assert!(
             error.starts_with("the store holds another chain"),

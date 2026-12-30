@@ -53,7 +53,7 @@ pub const MAX_LINE_BYTES: usize = 1 << 20;
 ///
 /// It also hashes what it reads: once every line has been read,
 /// [`Entities::hash`] is the archive hash of the very bytes the entities came
-/// from, so a writer never tags a commit with the hash of a file that changed
+/// from, so a writer never stores the hash of a file that changed
 /// between hashing and importing it, and reads the archive once instead of
 /// twice.
 pub struct Entities<'a> {

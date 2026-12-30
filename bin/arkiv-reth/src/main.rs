@@ -36,12 +36,13 @@ use arkiv_interfaces::gas::OpCost;
 use arkiv_reth_chainspec::ArkivChainSpec;
 use arkiv_reth_executor::ArkivEvmFactory;
 use arkiv_reth_golemdbprovider::{ArkivProvider, ArkivProviderBuilder};
-use arkiv_reth_statemanager::{BlockSeals, HostStore};
+use arkiv_reth_statemanager::{BlockSeals, GenesisAccount, HostStore, prepare_genesis};
 use clap::Parser;
 use clap::builder::RangedU64ValueParser;
 use node::ArkivNode;
 use reth::builder::{DebugNodeLauncher, Node, NodeTypesWithDBAdapter};
 use reth_db::DatabaseEnv;
+use reth_ethereum::chainspec::EthChainSpec;
 
 /// The node types the provider is generic over, with the database bound in.
 type ArkivNodeTypes = NodeTypesWithDBAdapter<ArkivNode, DatabaseEnv>;
@@ -175,9 +176,8 @@ fn golemdb_config(spec: &ArkivChainSpec) -> eyre::Result<arkiv_golemdb::GolemDbC
     })
 }
 
-/// How much history GolemDB keeps, as `ARKIV_STORE_HISTORY` names it. It
-/// covers blocks, transactions and receipts as well as state: GolemDB keeps
-/// them as long as their commit's history, and a node serves no block older.
+/// The state, transaction and receipt window. Headers and prefill digests
+/// remain available regardless of the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum History {
     /// That many past blocks besides the head.
@@ -205,7 +205,15 @@ impl History {
     /// GolemDB's pruning for this history; `None` keeps every commit.
     fn pruning_config(self) -> Option<arkiv_golemdb::PruningConfig> {
         match self {
-            Self::Blocks(window) => Some(arkiv_golemdb::PruningConfig::new(window)),
+            Self::Blocks(window) => {
+                use arkiv_golemdb::{PruningConfig, SegmentRetention};
+                use arkiv_reth_statemanager::segments::{HEADERS, PREFILL_ARCHIVES};
+                Some(
+                    PruningConfig::new(window)
+                        .with_segment_retention(HEADERS, SegmentRetention::All)
+                        .with_segment_retention(PREFILL_ARCHIVES, SegmentRetention::All),
+                )
+            }
             Self::Archive => None,
         }
     }
@@ -320,7 +328,6 @@ fn main() {
             })
             .clone()
     };
-    let seals = Arc::new(BlockSeals::new());
     let factory_open = open.clone();
     // `run_with_components` rather than `run`: the latter is bound to reth's
     // `ChainSpec`. The components closure gives the non-`node` subcommands
@@ -351,6 +358,17 @@ fn main() {
             })?;
             arkiv_tokenomics::FeeSchedule::from_model(&pricing.model)
                 .map_err(|e| eyre::eyre!("invalid host pricing: {e:?}"))?;
+            let chain = &builder.config().chain;
+            let prefill = chain
+                .prefilled_block_zero_state_root()
+                .map(|_| chain.prefill_genesis_hash().0);
+            let commits = prepare_genesis(
+                &store,
+                chain.genesis_header(),
+                prefill,
+                GenesisAccount::from_alloc(&chain.genesis().alloc),
+            )?;
+            let seals = Arc::new(BlockSeals::new(commits));
             let rpc_store = store.clone();
             let rpc_seals = seals.clone();
             // Arkiv node types: Ethereum's, on ArkivChainSpec, with our executor.
@@ -382,13 +400,9 @@ fn main() {
                     info!(target: "arkiv-reth", "arkiv_* RPC namespace registered");
                     Ok(())
                 });
-            let chain = &builder.config().chain;
-            let prefill = chain
-                .prefilled_block_zero_state_root()
-                .map(|_| chain.prefill_genesis_hash().0);
-            let launcher = builder.engine_api_launcher().with_provider_builder(
-                ArkivProviderBuilder::new(store.clone(), seals.clone()).prefill(prefill),
-            );
+            let launcher = builder
+                .engine_api_launcher()
+                .with_provider_builder(ArkivProviderBuilder::new(store.clone(), seals.clone()));
             let handle = builder
                 .launch_with(DebugNodeLauncher::new(launcher))
                 .await?;
@@ -532,6 +546,19 @@ mod tests {
                 "{wrong}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn only_state_transactions_and_receipts_follow_the_history_window() {
+        use arkiv_golemdb::SegmentRetention::{All, Window};
+        use arkiv_reth_statemanager::segments::{
+            HEADERS, PREFILL_ARCHIVES, RECEIPTS, TRANSACTIONS,
+        };
+        let config = History::Blocks(1).pruning_config().unwrap();
+        assert_eq!(config.segment_retention(HEADERS), All);
+        assert_eq!(config.segment_retention(PREFILL_ARCHIVES), All);
+        assert_eq!(config.segment_retention(TRANSACTIONS), Window(1));
+        assert_eq!(config.segment_retention(RECEIPTS), Window(1));
     }
 
     /// A window below the genesis minimum is refused, naming the setting;

@@ -379,7 +379,7 @@ pub enum CommitWaitError {
 impl core::fmt::Display for CommitWaitError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Store(error) => write!(f, "commit_by_tag: {error:?}"),
+            Self::Store(error) => write!(f, "read block by hash: {error:?}"),
             Self::NotComing(hash) => write!(
                 f,
                 "block {} is not in the Arkiv store and no adoption of it is on the way",
@@ -438,6 +438,7 @@ impl ExecutionKey {
 /// while two builds race.
 #[derive(Debug, Default)]
 pub struct BlockSeals {
+    commits: crate::BlockCommits,
     pending: Mutex<BTreeMap<u64, Vec<Candidate>>>,
     by_execution: Mutex<BTreeMap<ExecutionKey, SealedCommit>>,
     /// The last canonical block adoption finished with, committed or not.
@@ -488,8 +489,15 @@ fn log_purge(store: &HostStore, height: u64, commit: CommitId, report: PurgeRepo
 }
 
 impl BlockSeals {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(commits: crate::BlockCommits) -> Self {
+        Self {
+            commits,
+            ..Self::default()
+        }
+    }
+
+    pub const fn commits(&self) -> crate::BlockCommits {
+        self.commits
     }
 
     /// Seal `branch` as a candidate for the execution `key` describes, with
@@ -622,7 +630,10 @@ impl BlockSeals {
                     .pending
                     .lock()
                     .expect("the seal registry's lock is never poisoned");
-                let future = pending.split_off(&(height + 1));
+                let future = height
+                    .checked_add(1)
+                    .map(|next| pending.split_off(&next))
+                    .unwrap_or_default();
                 core::mem::replace(&mut *pending, future)
             };
 
@@ -635,21 +646,63 @@ impl BlockSeals {
                 .flat_map(|(_, candidates)| candidates)
                 .rfind(|candidate| candidate.sealed.state_root == state_root);
             self.forget_executions_through(height);
-            let saved = store.commit_by_tag(block_hash);
+            let saved = self.commits.by_hash(store, block_hash);
             candidate = phase.elapsed();
+            let expected = self
+                .commits
+                .commit(height)
+                .ok_or(ViewError::Graduate("block commit overflow"))?;
             if let Some(saved) = saved? {
+                if saved != expected {
+                    return Err(ViewError::Graduate(
+                        "adopted hash belongs to another height",
+                    ));
+                }
                 outcome = "already_committed";
                 return Ok(Some(saved));
             }
             let Some(Candidate {
                 branch,
                 purged: winner_purged,
-                ..
+                sealed,
             }) = winner
             else {
                 outcome = "no_candidate";
                 return Ok(None);
             };
+            if sealed.commit_nr != expected {
+                return Err(ViewError::Graduate(
+                    "sealed commit does not follow the canonical chain",
+                ));
+            }
+            let Some((block, rest)) = writes.split_first() else {
+                return Err(ViewError::Graduate("missing block row"));
+            };
+            let (transactions, receipts) = rest.split_at(rest.len() / 2);
+            if block.segment != crate::HEADERS
+                || transactions.len() != receipts.len()
+                || transactions.iter().zip(receipts).any(|(tx, receipt)| {
+                    tx.segment != crate::TRANSACTIONS
+                        || receipt.segment != crate::RECEIPTS
+                        || tx.key.is_none()
+                        || tx.key != receipt.key
+                })
+            {
+                return Err(ViewError::Graduate(
+                    "expected a header and matching transactions and receipts",
+                ));
+            }
+            let header = crate::segments::decode_header(&block.row)
+                .map_err(|_| ViewError::Graduate("malformed block header"))?;
+            if block.key != Some(arkiv_interfaces::store::SegmentKey(block_hash))
+                || header.number != height
+                || header.state_root.0 != state_root
+                || header.hash_slow().0 != block_hash
+            {
+                return Err(ViewError::Graduate(
+                    "block row disagrees with adopted block",
+                ));
+            }
             // One call, not one per row. A block is a row per transaction and a
             // row per receipt, and against an out-of-process store doing those
             // individually takes long enough that the chain moves on without us --
@@ -664,11 +717,18 @@ impl BlockSeals {
                 .collect();
             let appended = store.segment_append_many(branch.id(), &batch);
             append = phase.elapsed();
-            appended?;
-            // Tagged with the block hash, which is how a historical read finds the
-            // commit for a past block.
+            let ordinals = appended?;
+            if ordinals.len() != writes.len() || ordinals[0] != height {
+                return Err(ViewError::Graduate("block ordinal does not equal height"));
+            }
+            let (tx_ids, receipt_ids) = ordinals[1..].split_at(transactions.len());
+            if tx_ids != receipt_ids {
+                return Err(ViewError::Graduate(
+                    "transaction and receipt ordinals differ",
+                ));
+            }
             let phase = Instant::now();
-            let committed = branch.commit_tagged(block_hash);
+            let committed = branch.commit();
             commit = phase.elapsed();
             let committed = committed?;
             outcome = "committed";
@@ -724,7 +784,11 @@ impl BlockSeals {
         let started = Instant::now();
         let mut waited = false;
         let result = (|| {
-            let committed = || store.commit_by_tag(hash).map_err(CommitWaitError::Store);
+            let committed = || {
+                self.commits
+                    .by_hash(store, hash)
+                    .map_err(CommitWaitError::Store)
+            };
             // The usual case, without the lock.
             if let Some(commit) = committed()? {
                 return Ok(commit);
@@ -902,10 +966,29 @@ mod tests {
     /// A store with genesis committed, and the seal registry over it.
     fn adoptable() -> (HostStore, BlockSeals) {
         let store = crate::testkit::memory_golemdb();
-        store
-            .commit_tagged(store.begin(None).expect("begin"), [0u8; 32])
-            .expect("tag genesis");
+        let branch = OwnedBranch::begin(&store).unwrap();
+        crate::BlockCommits::default()
+            .commit_genesis(branch, |state_root| {
+                Ok(alloy_consensus::Header {
+                    state_root,
+                    ..Default::default()
+                })
+            })
+            .unwrap();
         (store, BlockSeals::default())
+    }
+
+    fn empty_block(number: u64, root: [u8; 32]) -> ([u8; 32], Vec<SegmentWrite>) {
+        let header = alloy_consensus::Header {
+            number,
+            state_root: root.into(),
+            ..Default::default()
+        };
+        let hash = header.hash_slow();
+        (
+            hash.0,
+            crate::segments::rows_for_block(&header, &[], &[], &[], hash).unwrap(),
+        )
     }
 
     /// A row of `segment` with `body` in each of its columns.
@@ -933,22 +1016,23 @@ mod tests {
             .seal(ExecutionKey::new(1, vec![]), branch, None)
             .expect("seal");
 
+        let (hash, mut block) = empty_block(1, sealed.state_root);
         let writes = [
-            a_row(crate::segments::BLOCKS, 0xb1, b"header"),
+            block.pop().unwrap(),
             a_row(crate::segments::TRANSACTIONS, 0x7a, b"tx"),
             a_row(crate::segments::RECEIPTS, 0x7a, b"receipt"),
         ];
         let [header, _, receipt] = &writes;
         let commit = seals
-            .adopt(&store, 1, [0xb1; 32], sealed.state_root, &writes)
+            .adopt(&store, 1, hash, sealed.state_root, &writes)
             .expect("adopt")
             .expect("a candidate was sealed at this height");
 
         assert_eq!(
             store
                 .segment_get(
-                    crate::segments::BLOCKS,
-                    SegmentAddress::Key(arkiv_interfaces::store::SegmentKey([0xb1; 32]))
+                    crate::segments::HEADERS,
+                    SegmentAddress::Key(arkiv_interfaces::store::SegmentKey(hash))
                 )
                 .expect("read"),
             Some(header.row.clone()),
@@ -976,7 +1060,7 @@ mod tests {
                 1,
                 [0xb1; 32],
                 [0; 32],
-                &[a_row(crate::segments::BLOCKS, 0xb1, b"header")],
+                &[a_row(crate::segments::HEADERS, 0xb1, b"header")],
             )
             .expect("adopt");
 
@@ -985,8 +1069,8 @@ mod tests {
         assert_eq!(
             store
                 .segment_get(
-                    crate::segments::BLOCKS,
-                    arkiv_interfaces::store::SegmentAddress::Ordinal(0)
+                    crate::segments::HEADERS,
+                    arkiv_interfaces::store::SegmentAddress::Ordinal(1)
                 )
                 .expect("read"),
             None,
@@ -1010,20 +1094,15 @@ mod tests {
                 .state_root;
         }
 
+        let (hash, rows) = empty_block(1, root);
         let commit = seals
-            .adopt(
-                &store,
-                1,
-                [0xb1; 32],
-                root,
-                &[a_row(crate::segments::BLOCKS, 0xb1, b"header")],
-            )
+            .adopt(&store, 1, hash, root, &rows)
             .expect("adopt")
             .expect("adopted");
 
         assert_eq!(
             store
-                .segment_rows_of(crate::segments::BLOCKS, commit)
+                .segment_rows_of(crate::segments::HEADERS, commit)
                 .expect("rows")
                 .len(),
             1,
@@ -1031,7 +1110,7 @@ mod tests {
         );
         assert_eq!(
             store
-                .segment_get(crate::segments::BLOCKS, SegmentAddress::Ordinal(1))
+                .segment_get(crate::segments::HEADERS, SegmentAddress::Ordinal(2))
                 .expect("read"),
             None,
             "the loser appended nothing",
@@ -1064,8 +1143,9 @@ mod tests {
             .seal(ExecutionKey::new(1, vec![([0xaa; 20], 0)]), loser, None)
             .expect("seal");
 
+        let (hash, rows) = empty_block(1, root);
         let commit = seals
-            .adopt(&store, 1, [0xb1; 32], root, &[])
+            .adopt(&store, 1, hash, root, &rows)
             .expect("adopt")
             .expect("the winner is adopted");
 
@@ -1116,23 +1196,119 @@ mod tests {
     #[test]
     fn a_saved_block_is_not_saved_again() {
         let (store, seals) = adoptable();
-        let rows = [a_row(crate::segments::BLOCKS, 0xb1, b"header")];
-        let mut saves = Vec::new();
+        let branch = OwnedBranch::begin(&store).unwrap();
+        let sealed = seals
+            .seal(ExecutionKey::new(1, vec![]), branch, None)
+            .unwrap();
+        let (hash, rows) = empty_block(1, sealed.state_root);
         for _ in 0..2 {
-            let branch = OwnedBranch::begin(&store).expect("begin");
-            let sealed = seals
-                .seal(ExecutionKey::new(1, vec![]), branch, None)
-                .expect("seal");
-            saves.push(
+            assert_eq!(
                 seals
-                    .adopt(&store, 1, [0xb1; 32], sealed.state_root, &rows)
-                    .expect("adopt")
-                    .expect("saved"),
+                    .adopt(&store, 1, hash, sealed.state_root, &rows)
+                    .unwrap(),
+                Some(sealed.commit_nr)
             );
+            assert_eq!(store.head(), sealed.commit_nr);
         }
+    }
 
-        assert_eq!(saves[0], saves[1], "the same commit both times");
-        assert_eq!(store.head(), saves[0], "and only one commit");
+    #[test]
+    fn adoption_rejects_gaps_and_mismatched_rows_before_publication() {
+        let (store, seals) = adoptable();
+        let head = store.head();
+        for case in 0..9 {
+            let height = if case == 0 { 2 } else { 1 };
+            let branch = OwnedBranch::begin(&store).unwrap();
+            let sealed = seals
+                .seal(ExecutionKey::new(height, vec![]), branch, None)
+                .unwrap();
+            let root = sealed.state_root;
+            let (mut hash, mut rows) = empty_block(height, root);
+            match case {
+                1 => rows.clear(),
+                2 => rows.push(rows[0].clone()),
+                3 => rows[0].key = None,
+                4 => (hash, rows) = empty_block(height + 1, root),
+                5 => (hash, rows) = empty_block(height, [0xaa; 32]),
+                6 => {
+                    hash[0] ^= 1;
+                    rows[0].key = Some(arkiv_interfaces::store::SegmentKey(hash));
+                }
+                7 => rows.push(a_row(crate::TRANSACTIONS, 1, b"tx")),
+                8 => {
+                    rows.push(a_row(crate::TRANSACTIONS, 1, b"tx"));
+                    rows.push(a_row(crate::RECEIPTS, 2, b"receipt"));
+                }
+                _ => {}
+            }
+            assert!(seals.adopt(&store, height, hash, root, &rows).is_err());
+            assert_eq!(store.head(), head);
+            assert!(seals.commits().by_hash(&store, hash).unwrap().is_none());
+        }
+        let branch = OwnedBranch::begin(&store).unwrap();
+        let sealed = seals
+            .seal(ExecutionKey::new(1, vec![]), branch, None)
+            .unwrap();
+        let (hash, rows) = empty_block(1, sealed.state_root);
+        assert_eq!(
+            seals
+                .adopt(&store, 1, hash, sealed.state_root, &rows)
+                .unwrap(),
+            Some(sealed.commit_nr)
+        );
+    }
+
+    #[test]
+    fn unexpected_append_ordinal_discards_the_branch() {
+        let store = crate::testkit::memory_golemdb();
+        store.commit(store.begin(None).unwrap()).unwrap();
+        let seals = BlockSeals::default();
+        let branch = OwnedBranch::begin(&store).unwrap();
+        let sealed = seals
+            .seal(ExecutionKey::new(1, vec![]), branch, None)
+            .unwrap();
+        let (hash, rows) = empty_block(1, sealed.state_root);
+        assert!(
+            seals
+                .adopt(&store, 1, hash, sealed.state_root, &rows)
+                .is_err()
+        );
+        assert_eq!(store.head(), CommitId(1));
+        assert!(
+            store
+                .segment_get(
+                    crate::HEADERS,
+                    arkiv_interfaces::store::SegmentAddress::Ordinal(0)
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn mismatched_transaction_and_receipt_ordinals_discard_the_branch() {
+        let (store, seals) = adoptable();
+        let branch = OwnedBranch::begin(&store).unwrap();
+        let id = branch.id();
+        let sealed = seals
+            .seal(ExecutionKey::new(1, vec![]), branch, None)
+            .unwrap();
+        // Simulate an extra transaction already staged without its receipt.
+        let extra = a_row(crate::TRANSACTIONS, 1, b"extra");
+        store
+            .segment_append(id, extra.segment, extra.key, extra.row)
+            .unwrap();
+        let (hash, mut rows) = empty_block(1, sealed.state_root);
+        rows.push(a_row(crate::TRANSACTIONS, 2, b"tx"));
+        rows.push(a_row(crate::RECEIPTS, 2, b"receipt"));
+        assert!(matches!(
+            seals.adopt(&store, 1, hash, sealed.state_root, &rows),
+            Err(ViewError::Graduate(
+                "transaction and receipt ordinals differ"
+            ))
+        ));
+        assert_eq!(store.head(), CommitId(1));
+        assert_eq!(seals.commits().by_hash(&store, hash), Ok(None));
     }
 
     /// Across several blocks, the `transactions` and `receipts` ordinals stay
@@ -1191,25 +1367,34 @@ mod tests {
 
         for (index, nonces) in blocks.iter().enumerate() {
             let height = index as u64 + 1;
-            let block_hash = B256::repeat_byte(height as u8);
             let transactions: Vec<_> = nonces.iter().map(|n| transaction(*n)).collect();
             let senders = vec![Address::repeat_byte(3); transactions.len()];
             let receipts: Vec<_> = nonces.iter().map(|n| receipt(n + 1)).collect();
-            let header = Header {
-                number: height,
-                ..Default::default()
-            };
-            let writes = rows_for_block(&header, &transactions, &senders, &receipts, block_hash)
-                .expect("the block's parts agree");
-
             let branch = OwnedBranch::begin(&store).expect("begin");
             let sealed = seals
                 .seal(ExecutionKey::new(height, vec![]), branch, None)
                 .expect("seal");
+            let header = Header {
+                number: height,
+                state_root: sealed.state_root.into(),
+                ..Default::default()
+            };
+            let block_hash = header.hash_slow();
+            let writes = rows_for_block(&header, &transactions, &senders, &receipts, block_hash)
+                .expect("the block's parts agree");
+
             seals
                 .adopt(&store, height, block_hash.0, sealed.state_root, &writes)
                 .expect("adopt")
                 .expect("a candidate was sealed at this height");
+            assert_eq!(seals.commits().head_header(&store).unwrap(), header);
+            let start = mined.len() as u64;
+            for segment in [TRANSACTIONS, RECEIPTS] {
+                assert_eq!(
+                    store.segment_range_of(segment, sealed.commit_nr),
+                    Ok(start..start + transactions.len() as u64)
+                );
+            }
             mined.extend(transactions.iter().map(|tx| *tx.hash()));
         }
 
@@ -1217,6 +1402,10 @@ mod tests {
         for (ordinal, hash) in mined.iter().enumerate() {
             let ordinal = ordinal as u64;
             for segment in [TRANSACTIONS, RECEIPTS] {
+                assert_eq!(
+                    store.segment_ordinal_of(segment, SegmentKey(hash.0)),
+                    Ok(Some(ordinal))
+                );
                 let by_ordinal = store
                     .segment_get(segment, SegmentAddress::Ordinal(ordinal))
                     .expect("read by ordinal");
@@ -1246,7 +1435,11 @@ mod tests {
         let (store, seals) = adoptable();
         assert_eq!(
             seals
-                .wait_for_commit(&store, [0u8; 32], || false)
+                .wait_for_commit(
+                    &store,
+                    seals.commits().head_header(&store).unwrap().hash_slow().0,
+                    || false
+                )
                 .expect("committed"),
             store.head(),
         );
@@ -1261,44 +1454,48 @@ mod tests {
         ));
     }
 
-    /// Wait for block `[1; 32]` as reth's head, with `adoption` started only
-    /// once the wait has seen the block missing, so the test always waits.
-    fn wait_with_adoption<T: Send + 'static>(
-        adoption: impl Fn(HostStore, Arc<BlockSeals>) -> T + Send + Clone + 'static,
-    ) -> (Result<CommitId, CommitWaitError>, T) {
+    /// Start adoption only after the wait has seen that block one is absent.
+    fn wait_with_adoption(save: bool) -> (Result<CommitId, CommitWaitError>, CommitId) {
         let (store, seals) = adoptable();
         let seals = Arc::new(seals);
+        let branch = OwnedBranch::begin(&store).unwrap();
+        let sealed = seals
+            .seal(ExecutionKey::new(1, vec![]), branch, None)
+            .unwrap();
+        let (hash, rows) = empty_block(1, sealed.state_root);
         let started = std::sync::OnceLock::new();
-        let waited = seals.wait_for_commit(&store, [1u8; 32], || {
+        let waited = seals.wait_for_commit(&store, hash, || {
             started.get_or_init(|| {
-                let (store, seals, adoption) = (store.clone(), seals.clone(), adoption.clone());
-                std::thread::spawn(move || adoption(store, seals))
+                let (store, seals, rows) = (store.clone(), seals.clone(), rows.clone());
+                std::thread::spawn(move || {
+                    if save {
+                        seals
+                            .adopt(&store, 1, hash, sealed.state_root, &rows)
+                            .unwrap()
+                            .unwrap();
+                    }
+                    seals.finish_adoption(hash);
+                })
             });
             true
         });
-        let adopted = started
+        started
             .into_inner()
-            .expect("the wait asked whether the block is reth's head")
+            .expect("waited before adoption")
             .join()
-            .expect("adoption");
-        (waited, adopted)
+            .unwrap();
+        (waited, store.head())
     }
 
     #[test]
     fn the_head_is_returned_once_adoption_commits_it() {
-        let (waited, commit) = wait_with_adoption(|store, seals| {
-            let commit = store
-                .commit_tagged(store.begin(None).expect("begin"), [1u8; 32])
-                .expect("commit");
-            seals.finish_adoption([1u8; 32]);
-            commit
-        });
+        let (waited, commit) = wait_with_adoption(true);
         assert_eq!(waited.expect("committed"), commit);
     }
 
     #[test]
     fn the_head_is_not_coming_once_adoption_finishes_without_committing_it() {
-        let (waited, ()) = wait_with_adoption(|_, seals| seals.finish_adoption([1u8; 32]));
+        let (waited, _) = wait_with_adoption(false);
         assert!(matches!(waited, Err(CommitWaitError::NotComing(_))));
     }
 }

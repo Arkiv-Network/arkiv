@@ -1,25 +1,9 @@
 //! What the append-only tier holds, and how a row is named.
 //!
-//! Three segments cover everything reth's database held that is not account
-//! state: the blocks, the transactions in them, and the receipts they produced.
-//! All three are write-once, read-by-name and never updated, which is why they
-//! sit outside the state root rather than under it.
-//!
-//! | Segment | Row | Named by |
-//! | --- | --- | --- |
-//! | [`BLOCKS`] | the header, plus its body's transaction hashes | the block hash |
-//! | [`TRANSACTIONS`] | the transaction, its recovered sender, and its block's hash | the transaction hash |
-//! | [`RECEIPTS`] | the receipt | its transaction's hash |
-//!
-//! # Why the names matter
-//!
-//! A row's name *is* the hash reth would look it up by, so
-//! `transaction_by_hash` is a direct read and Arkiv keeps no index of its own.
-//! The two lookups that are not by hash — "the transactions of block N" and
-//! "the receipts of block N" — come from the store's own
-//! [`segment_range_of`](arkiv_interfaces::store::Store::segment_range_of),
-//! which reports what one commit appended. A block is one commit, so that
-//! range *is* the block's rows.
+//! One header per block, keyed by hash and numbered from genesis. The
+//! transactions and receipts appended in the same commit form the body and
+//! share a dense ordinal space. A retained empty block needs only its header.
+//! Archive digests are written during prefill, before the first block.
 //!
 //! # Encodings
 //!
@@ -41,7 +25,9 @@ use arkiv_interfaces::store::{SegmentKey, SegmentRow};
 use reth_ethereum::{Receipt, TransactionSigned};
 
 /// Block headers, named by block hash.
-pub const BLOCKS: &str = "blocks";
+pub const HEADERS: &str = "headers";
+/// Archive digests for resuming an interrupted prefill, in import order.
+pub const PREFILL_ARCHIVES: &str = "prefill_archives";
 /// Transactions with their senders, named by transaction hash.
 pub const TRANSACTIONS: &str = "transactions";
 /// Receipts, named by their transaction's hash.
@@ -49,7 +35,12 @@ pub const RECEIPTS: &str = "receipts";
 /// Every segment and how many columns its rows have, as the encoders below
 /// write them. A store that declares its segments up front, as GolemDB does,
 /// takes them from here.
-pub const ALL: [(&str, usize); 3] = [(BLOCKS, 2), (TRANSACTIONS, 3), (RECEIPTS, 1)];
+pub const ALL: [(&str, usize); 4] = [
+    (HEADERS, 1),
+    (TRANSACTIONS, 3),
+    (RECEIPTS, 1),
+    (PREFILL_ARCHIVES, 1),
+];
 
 /// One row to append, with the segment it belongs to and the name it takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,19 +48,6 @@ pub struct SegmentWrite {
     pub segment: &'static str,
     pub key: Option<SegmentKey>,
     pub row: SegmentRow,
-}
-
-/// What a decoded `blocks` row holds: the header, and the hashes of the
-/// transactions in that block, in order.
-///
-/// The hashes are what turn "block N's transactions" into reads of the
-/// `transactions` segment, and they are what `block_body_indices` is derived
-/// from. Storing them costs 32 bytes per transaction and saves keeping a
-/// separate index.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredBlock {
-    pub header: Header,
-    pub transactions: Vec<B256>,
 }
 
 /// What a decoded `transactions` row holds.
@@ -113,24 +91,23 @@ pub fn rows_for_block(
         });
     }
 
-    let hashes: Vec<B256> = transactions.iter().map(|tx| *tx.hash()).collect();
     let mut writes = Vec::with_capacity(1 + transactions.len() * 2);
     writes.push(SegmentWrite {
-        segment: BLOCKS,
+        segment: HEADERS,
         key: Some(SegmentKey(block_hash.0)),
-        row: encode_block(header, &hashes),
+        row: encode_header(header),
     });
-    for ((transaction, sender), hash) in transactions.iter().zip(senders).zip(&hashes) {
+    for (transaction, sender) in transactions.iter().zip(senders) {
         writes.push(SegmentWrite {
             segment: TRANSACTIONS,
-            key: Some(SegmentKey(hash.0)),
+            key: Some(SegmentKey(transaction.hash().0)),
             row: encode_transaction(transaction, *sender, block_hash),
         });
     }
-    for (receipt, hash) in receipts.iter().zip(&hashes) {
+    for (transaction, receipt) in transactions.iter().zip(receipts) {
         writes.push(SegmentWrite {
             segment: RECEIPTS,
-            key: Some(SegmentKey(hash.0)),
+            key: Some(SegmentKey(transaction.hash().0)),
             row: encode_receipt(receipt),
         });
     }
@@ -177,14 +154,8 @@ impl core::error::Error for SegmentWriteError {}
 
 // -- encoding -------------------------------------------------------------
 
-/// Column 0 is the RLP header; column 1 is its transaction hashes, 32 bytes
-/// each, concatenated.
-fn encode_block(header: &Header, transactions: &[B256]) -> SegmentRow {
-    let mut hashes = Vec::with_capacity(transactions.len() * 32);
-    for hash in transactions {
-        hashes.extend_from_slice(hash.as_slice());
-    }
-    vec![alloy_rlp::encode(header), hashes]
+pub(crate) fn encode_header(header: &Header) -> SegmentRow {
+    vec![alloy_rlp::encode(header)]
 }
 
 /// Column 0 is the EIP-2718 transaction, column 1 its 20-byte sender, column 2
@@ -226,22 +197,11 @@ impl core::fmt::Display for MalformedRow {
 
 impl core::error::Error for MalformedRow {}
 
-pub fn decode_block(row: &SegmentRow) -> Result<StoredBlock, MalformedRow> {
-    let [header, hashes] = row.as_slice() else {
-        return Err(MalformedRow("a blocks row has two columns"));
+pub fn decode_header(row: &SegmentRow) -> Result<Header, MalformedRow> {
+    let [header] = row.as_slice() else {
+        return Err(MalformedRow("a headers row has one column"));
     };
-    let header =
-        Header::decode(&mut header.as_slice()).map_err(|_| MalformedRow("header is not RLP"))?;
-    if !hashes.len().is_multiple_of(32) {
-        return Err(MalformedRow("transaction hashes are not a multiple of 32"));
-    }
-    Ok(StoredBlock {
-        header,
-        transactions: hashes
-            .chunks_exact(32)
-            .map(|chunk| B256::from_slice(chunk))
-            .collect(),
-    })
+    alloy_rlp::decode_exact(header).map_err(|_| MalformedRow("header is not RLP"))
 }
 
 pub fn decode_transaction(row: &SegmentRow) -> Result<StoredTransaction, MalformedRow> {
@@ -301,7 +261,7 @@ mod tests {
     #[test]
     fn all_matches_what_the_encoders_write() {
         let rows = [
-            (BLOCKS, encode_block(&Header::default(), &[])),
+            (HEADERS, encode_header(&Header::default())),
             (
                 TRANSACTIONS,
                 encode_transaction(&a_transaction(), Address::ZERO, B256::ZERO),
@@ -315,24 +275,13 @@ mod tests {
     }
 
     #[test]
-    fn a_block_row_round_trips() {
+    fn a_header_row_round_trips() {
         let header = Header {
             number: 7,
             gas_limit: 30_000_000,
             ..Default::default()
         };
-        let hashes = vec![B256::repeat_byte(1), B256::repeat_byte(2)];
-        let decoded = decode_block(&encode_block(&header, &hashes)).expect("decode");
-        assert_eq!(decoded.header, header);
-        assert_eq!(decoded.transactions, hashes);
-    }
-
-    #[test]
-    fn a_block_with_no_transactions_round_trips() {
-        // The common case on a quiet chain, and the one an off-by-one in the
-        // hash packing would break.
-        let decoded = decode_block(&encode_block(&Header::default(), &[])).expect("decode");
-        assert!(decoded.transactions.is_empty());
+        assert_eq!(decode_header(&encode_header(&header)).unwrap(), header);
     }
 
     #[test]
@@ -361,12 +310,12 @@ mod tests {
 
     #[test]
     fn a_malformed_row_is_an_error_not_a_panic() {
-        assert!(decode_block(&vec![]).is_err());
-        assert!(decode_block(&vec![vec![0xff], vec![]]).is_err());
+        assert!(decode_header(&vec![]).is_err());
+        assert!(decode_header(&vec![vec![0xff]]).is_err());
         assert!(decode_receipt(&vec![vec![0xff; 4]]).is_err());
-        // A hash column that is not a whole number of hashes.
+        // Reject the old header plus transaction hash list format.
         let header = alloy_rlp::encode(Header::default());
-        assert!(decode_block(&vec![header, vec![0u8; 33]]).is_err());
+        assert!(decode_header(&vec![header, vec![0u8; 33]]).is_err());
     }
 
     #[test]
@@ -389,7 +338,7 @@ mod tests {
         let writes =
             rows_for_block(&Header::default(), &[], &[], &[], B256::repeat_byte(9)).expect("rows");
         assert_eq!(writes.len(), 1);
-        assert_eq!(writes[0].segment, BLOCKS);
+        assert_eq!(writes[0].segment, HEADERS);
         assert_eq!(writes[0].key, Some(SegmentKey([9u8; 32])));
     }
 }

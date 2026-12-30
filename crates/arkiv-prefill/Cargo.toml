@@ -12,6 +12,7 @@ arkiv-interfaces.workspace = true
 # `Ident32`: attribute names the node's decoder would accept.
 arkiv-bindings.workspace = true
 # `Keccak256`, the archive hash.
+alloy-consensus.workspace = true
 alloy-primitives.workspace = true
 serde.workspace = true
 # `raw_value`: the cap rewrites only `$expiresAt`'s own text.

@@ -138,13 +138,14 @@ fn a_discarded_frame_keeps_what_it_spent() {
 #[test]
 fn the_prefill_record_is_part_of_the_root() {
     use arkiv_golemdb_state::prefill::{self, PrefillCounters};
-    use arkiv_interfaces::store::{ReadTarget, StoreExt};
+    use arkiv_interfaces::store::ReadTarget;
 
     let root_after = |total| {
         let store = GolemDbStore::open_memory(&config()).expect("open golemdb");
         let branch = store.begin(None).expect("begin");
         prefill::start(&store, branch, total, [0x4f; 32]).expect("start");
         assert_eq!(prefill::bump(&store, branch), Ok(1));
+        let root = store.seal(branch).expect("seal").state_root;
         let commit = store.commit(branch).expect("commit");
         assert_eq!(
             prefill::read(&store, ReadTarget::Commit(commit)),
@@ -154,7 +155,7 @@ fn the_prefill_record_is_part_of_the_root() {
                 genesis_hash: [0x4f; 32],
             }))
         );
-        store.commit_hash(commit).expect("root")
+        root
     };
     assert_eq!(
         root_after(3),
