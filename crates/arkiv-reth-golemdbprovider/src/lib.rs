@@ -1,22 +1,8 @@
-//! [`ArkivProvider`]: the provider the node runs on, on its way to GolemDB.
+//! [`ArkivProvider`] combines the durable chain with reth's in-memory state.
 //!
-//! reth's [`BlockchainProvider`] answers every storage question the node asks —
-//! blocks, headers, receipts, transactions, account state. Arkiv is moving that
-//! storage into GolemDB (#145), and the engine will only accept a type that
-//! answers all of it, so the move cannot be done one question at a time from
-//! the outside. It has to be done from inside a provider of our own.
-//!
-//! This is that provider, at its starting point: a newtype that forwards every
-//! question to reth's. It changes no behaviour, which is the point — it is the
-//! baseline the migration moves away from, one trait at a time, with a working
-//! node at every step.
-//!
-//! The delegation is generated from reth's own impls rather than hand-written,
-//! so it matches signature for signature. As a trait group moves to GolemDB its
-//! `self.inner` forwarding is replaced; when the last one goes, so does the
-//! inner provider.
-//!
-//! [`BlockchainProvider`]: reth_provider::providers::BlockchainProvider
+//! Committed blocks live at their heights in GolemDB's `blocks` segment.
+//! The block hash is the row key. The inner provider also knows about
+//! pending blocks and canonical blocks that adoption has yet to publish.
 
 mod blocks;
 pub mod state;
@@ -30,16 +16,14 @@ use alloy_eips::{BlockHashOrNumber, BlockId, BlockNumHash, BlockNumberOrTag};
 use alloy_primitives::{Address, B256, BlockHash, BlockNumber, TxHash, TxNumber};
 use alloy_rpc_types_engine::ForkchoiceState;
 use arkiv_interfaces::store::{
-    CommitId, SegmentAddress, SegmentKey, SegmentOrdinal, SegmentRow, Store,
+    CommitId, SegmentAddress, SegmentKey, SegmentRow, Store, StoreError,
 };
-use arkiv_reth_statemanager::{
-    BlockSeals, GolemAccounts, HostStore, check_genesis_root, prepare_genesis, segments,
-};
+use arkiv_reth_statemanager::{BlockSeals, CommitWaitError, GolemAccounts, HostStore, segments};
 use reth_chain_state::{
     CanonicalInMemoryState, CanonicalStateProvider, ExecutedBlock, ForkChoiceNotifications,
     ForkChoiceSubscriptions, PersistedBlockNotifications, PersistedBlockSubscriptions,
 };
-use reth_chainspec::{ChainInfo, EthChainSpec};
+use reth_chainspec::ChainInfo;
 use reth_db_api::models::{AccountBeforeTx, BlockNumberAddress, StoredBlockBodyIndices};
 use reth_execution_types::{ExecutionOutcome, RecoveredBlockAndExecutionOutput};
 use reth_node_builder::EngineProviderBuilder;
@@ -69,20 +53,14 @@ use reth_storage_api::{
 };
 use reth_storage_errors::provider::{ProviderError, ProviderResult};
 use std::ops::{RangeBounds, RangeInclusive};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Instant;
 
-/// The node's provider. Forwards everything to reth's for now; see the module
-/// docs for what replaces each group.
+/// The node's provider over GolemDB and reth's in-memory chain.
 #[derive(Debug)]
 pub struct ArkivProvider<N: ProviderNodeTypes> {
     inner: BlockchainProvider<N>,
     store: HostStore,
-    /// The block number of the `blocks` segment's first row, once read.
-    /// Shared across clones because the provider is cloned per request and
-    /// the answer is a property of the store — see
-    /// [`blocks_base`](Self::blocks_base).
-    blocks_base: Arc<OnceLock<BlockNumber>>,
     /// Adoption's signal, which reads of reth's head wait on.
     seals: Arc<BlockSeals>,
 }
@@ -94,33 +72,13 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
         Self {
             inner,
             store,
-            blocks_base: Arc::new(OnceLock::new()),
             seals,
         }
     }
 
-    /// The commit holding the head this node reports: reth's canonical head,
-    /// or the store's when the store has got further (`chain_info`).
-    ///
-    /// reth makes a block canonical, and serves its receipts, a moment before
-    /// adoption commits it. A read of the current state in that window waits
-    /// for the commit rather than answering from the block before: a client
-    /// that sends its next transaction on seeing a receipt must have it
-    /// checked against the state that receipt describes.
-    ///
-    /// While the node catches up the store can be ahead instead, since the
-    /// engine validator saves a block before reth makes it canonical. The
-    /// state served is then the store's head, the block the node reports.
+    /// The tip may already be canonical while adoption is still writing it.
     fn tip_commit(&self) -> ProviderResult<CommitId> {
-        let head = self.chain_info()?.best_hash;
-        let is_head = || {
-            self.inner
-                .chain_info()
-                .is_ok_and(|info| info.best_hash == head)
-        };
-        self.seals
-            .wait_for_commit(&self.store, head.0, is_head)
-            .map_err(ProviderError::other)
+        self.commit_of(self.chain_info()?.best_hash)
     }
 
     /// The provider being delegated to. Shrinks as trait groups move across.
@@ -128,12 +86,7 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
         &self.inner
     }
 
-    /// The store the migrated traits read from.
-    ///
-    /// Carried now, used by none of the impls yet: a trait group cannot move
-    /// across until the provider can reach the store, and threading it through
-    /// the builder and the node is a change worth making on its own rather
-    /// than inside the first migration.
+    /// The store backing committed blocks and state.
     pub const fn store(&self) -> &HostStore {
         &self.store
     }
@@ -146,7 +99,6 @@ impl<N: ProviderNodeTypes> Clone for ArkivProvider<N> {
         Self {
             inner: self.inner.clone(),
             store: self.store.clone(),
-            blocks_base: self.blocks_base.clone(),
             seals: self.seals.clone(),
         }
     }
@@ -242,10 +194,6 @@ impl<N: ProviderNodeTypes> HeaderProvider for ArkivProvider<N> {
     /// From the `blocks` segment, falling back to reth for a block the store
     /// does not have.
     ///
-    /// The fallback is what makes this safe to land on a running chain: every
-    /// block written before this node started appending them is only in reth's
-    /// database, and refusing those would break `eth_getBlockByHash` for the
-    /// whole history. It goes away with reth's copy, in step 6.
     fn header(&self, block_hash: BlockHash) -> ProviderResult<Option<Self::Header>> {
         match self.stored_header(block_hash)? {
             Some(header) => Ok(Some(header)),
@@ -254,10 +202,10 @@ impl<N: ProviderNodeTypes> HeaderProvider for ArkivProvider<N> {
     }
 
     fn header_by_number(&self, num: BlockNumber) -> ProviderResult<Option<Self::Header>> {
-        let Some(hash) = self.block_hash(num)? else {
-            return self.inner.header_by_number(num);
-        };
-        self.header(hash)
+        match self.stored_at_height(num)? {
+            Some((_, header)) => Ok(Some(header)),
+            None => self.inner.header_by_number(num),
+        }
     }
 
     fn headers_range(
@@ -280,19 +228,9 @@ impl<N: ProviderNodeTypes> HeaderProvider for ArkivProvider<N> {
         &self,
         number: BlockNumber,
     ) -> ProviderResult<Option<SealedHeader<Self::Header>>> {
-        // Falls back whenever the store cannot answer, including when reth has
-        // no canonical hash for the height yet -- a block being built is in
-        // reth's in-memory chain but not in its hash index, and answering
-        // `None` there stops the payload builder.
-        //
-        // Sealed with reth's own hash rather than re-hashing the header: a
-        // disagreement between the two is a bug that must surface in reth's
-        // own root check, not be papered over here.
-        let Some(hash) = self.block_hash(number)? else {
-            return self.inner.sealed_header(number);
-        };
-        match self.stored_header(hash)? {
-            Some(header) => Ok(Some(SealedHeader::new(header, hash))),
+        // A block being built can exist only in reth's in-memory chain.
+        match self.stored_at_height(number)? {
+            Some((hash, header)) => Ok(Some(SealedHeader::new(header, hash))),
             None => self.inner.sealed_header(number),
         }
     }
@@ -374,14 +312,7 @@ fn heights(
 impl<N: ProviderNodeTypes> BlockHashReader for ArkivProvider<N> {
     /// From the `blocks` segment by ordinal, falling back to reth.
     ///
-    /// This is the keystone of the height side of the tier: `header_by_number`,
-    /// `sealed_header`, `block_hash_of` and `numbered_block_state` all ask it for
-    /// the hash they then look a block up by, so they follow it across without
-    /// changing.
-    ///
-    /// The fallback covers both ends — blocks older than the segment's first
-    /// row, which exist only in reth's database, and a height above its last,
-    /// which is a block reth is still building.
+    /// The fallback covers in-memory blocks awaiting adoption.
     fn block_hash(&self, number: u64) -> ProviderResult<Option<B256>> {
         match self.stored_at_height(number)? {
             Some((hash, _)) => Ok(Some(hash)),
@@ -419,13 +350,20 @@ impl<N: ProviderNodeTypes> BlockHashReader for ArkivProvider<N> {
 impl<N: ProviderNodeTypes> BlockNumReader for ArkivProvider<N> {
     fn chain_info(&self) -> ProviderResult<ChainInfo> {
         let inner = self.inner.chain_info()?;
-        match self.store_head_num_hash()? {
-            Some((number, hash)) if number > inner.best_number => Ok(ChainInfo {
-                best_number: number,
-                best_hash: hash,
-            }),
-            _ => Ok(inner),
+        // Most calls need only the durable height. Read and hash a header
+        // when the store is ahead of the in-memory tip.
+        if self.store_head_block()? <= inner.best_number {
+            return Ok(inner);
         }
+        let header = self
+            .seals
+            .commits()
+            .head_header(&self.store)
+            .map_err(|e| ProviderError::other(std::io::Error::other(e.to_string())))?;
+        Ok(ChainInfo {
+            best_number: header.number,
+            best_hash: header.hash_slow(),
+        })
     }
 
     fn best_block_number(&self) -> ProviderResult<BlockNumber> {
@@ -441,8 +379,7 @@ impl<N: ProviderNodeTypes> BlockNumReader for ArkivProvider<N> {
     }
 
     /// From the named `blocks` row — the hash is the row's name, so this is a
-    /// point read and needs no index. Falls back to reth for a block written
-    /// before this node started appending them.
+    /// point read. A pending block can still be in reth alone.
     fn block_number(&self, hash: B256) -> ProviderResult<Option<BlockNumber>> {
         match self.stored_header(hash)? {
             Some(header) => Ok(Some(header.number())),
@@ -613,27 +550,20 @@ impl<N: ProviderNodeTypes> TransactionsProvider for ArkivProvider<N> {
     /// The ordinal the row named by this hash sits at — a name lookup, which
     /// is all a transaction number is here.
     fn transaction_id(&self, tx_hash: TxHash) -> ProviderResult<Option<TxNumber>> {
-        if !self.ordinals_are_tx_numbers()? {
-            return self.inner.transaction_id(tx_hash);
-        }
         match self
             .store
             .segment_ordinal_of(segments::TRANSACTIONS, SegmentKey(tx_hash.0))
-            .map_err(|e| {
-                ProviderError::other(std::io::Error::other(format!(
-                    "golemdb segment_ordinal_of(transactions): {e:?}"
-                )))
-            })? {
-            Some(ordinal) => Ok(Some(ordinal)),
-            None => self.inner.transaction_id(tx_hash),
+        {
+            Ok(Some(ordinal)) => Ok(Some(ordinal)),
+            Ok(None) | Err(StoreError::NotImplemented) => self.inner.transaction_id(tx_hash),
+            Err(e) => Err(ProviderError::other(std::io::Error::other(format!(
+                "golemdb segment_ordinal_of(transactions): {e:?}"
+            )))),
         }
     }
 
     /// By ordinal, which is what the number is.
     fn transaction_by_id(&self, id: TxNumber) -> ProviderResult<Option<Self::Transaction>> {
-        if !self.ordinals_are_tx_numbers()? {
-            return self.inner.transaction_by_id(id);
-        }
         match self.transaction_row_at(id)? {
             Some((transaction, _, _)) => Ok(Some(transaction)),
             None => self.inner.transaction_by_id(id),
@@ -744,9 +674,6 @@ impl<N: ProviderNodeTypes> TransactionsProvider for ArkivProvider<N> {
         &self,
         range: impl RangeBounds<TxNumber>,
     ) -> ProviderResult<Vec<Self::Transaction>> {
-        if !self.ordinals_are_tx_numbers()? {
-            return self.inner.transactions_by_tx_range(range);
-        }
         let (start, last) = tx_bounds(&range);
         let mut transactions = Vec::new();
         let mut id = start;
@@ -769,9 +696,6 @@ impl<N: ProviderNodeTypes> TransactionsProvider for ArkivProvider<N> {
         &self,
         range: impl RangeBounds<TxNumber>,
     ) -> ProviderResult<Vec<Address>> {
-        if !self.ordinals_are_tx_numbers()? {
-            return self.inner.senders_by_tx_range(range);
-        }
         let (start, last) = tx_bounds(&range);
         let mut senders = Vec::new();
         let mut id = start;
@@ -792,9 +716,6 @@ impl<N: ProviderNodeTypes> TransactionsProvider for ArkivProvider<N> {
     /// stored there — recovering it from the signature again would cost more
     /// than the read.
     fn transaction_sender(&self, id: TxNumber) -> ProviderResult<Option<Address>> {
-        if !self.ordinals_are_tx_numbers()? {
-            return self.inner.transaction_sender(id);
-        }
         match self.transaction_row_at(id)? {
             Some((_, sender, _)) => Ok(Some(sender)),
             None => self.inner.transaction_sender(id),
@@ -807,9 +728,6 @@ impl<N: ProviderNodeTypes> ReceiptProvider for ArkivProvider<N> {
 
     /// By ordinal: a receipt sits at the same ordinal as its transaction.
     fn receipt(&self, id: TxNumber) -> ProviderResult<Option<Self::Receipt>> {
-        if !self.ordinals_are_tx_numbers()? {
-            return self.inner.receipt(id);
-        }
         match self.receipt_row_at(id)? {
             Some(receipt) => Ok(Some(receipt)),
             None => self.inner.receipt(id),
@@ -852,9 +770,6 @@ impl<N: ProviderNodeTypes> ReceiptProvider for ArkivProvider<N> {
         &self,
         range: impl RangeBounds<TxNumber>,
     ) -> ProviderResult<Vec<Self::Receipt>> {
-        if !self.ordinals_are_tx_numbers()? {
-            return self.inner.receipts_by_tx_range(range);
-        }
         let (start, last) = tx_bounds(&range);
         let mut receipts = Vec::new();
         let mut id = start;
@@ -912,37 +827,27 @@ impl<N: ProviderNodeTypes> BlockBodyIndicesProvider for ArkivProvider<N> {
     /// [`Store::segment_range_of`](arkiv_interfaces::store::Store::segment_range_of)
     /// has to place an empty range rather than return `0..0`.
     ///
-    /// The commit is resolved through the tag directly rather than through
-    /// `commit_of`, which refuses anything but the head: that guard is about
-    /// reading *state* at an old commit, which GolemDB cannot do. What a
-    /// commit appended to a segment is a recorded fact about the past and is
-    /// served for any retained commit.
+    /// Genesis has an empty body before the first transaction.
     fn block_body_indices(
         &self,
         number: BlockNumber,
     ) -> ProviderResult<Option<StoredBlockBodyIndices>> {
-        if !self.ordinals_are_tx_numbers()? {
+        if self.stored_at_height(number)?.is_none() {
             return self.inner.block_body_indices(number);
         }
-        let Some(hash) = self.block_hash(number)? else {
-            return self.inner.block_body_indices(number);
-        };
-        let found = self.store.commit_by_tag(hash.0).map_err(|e| {
-            ProviderError::other(std::io::Error::other(format!(
-                "golemdb commit_by_tag: {e:?}"
-            )))
-        })?;
-        let Some(commit) = found else {
-            return self.inner.block_body_indices(number);
-        };
-        let range = self
-            .store
-            .segment_range_of(segments::TRANSACTIONS, commit)
-            .map_err(|e| {
-                ProviderError::other(std::io::Error::other(format!(
+        if number == 0 {
+            return Ok(Some(StoredBlockBodyIndices::default()));
+        }
+        let commit = self.block_commit(number)?;
+        let range = match self.store.segment_range_of(segments::TRANSACTIONS, commit) {
+            Ok(range) => range,
+            Err(StoreError::NotImplemented) => return self.inner.block_body_indices(number),
+            Err(e) => {
+                return Err(ProviderError::other(std::io::Error::other(format!(
                     "golemdb segment_range_of(transactions): {e:?}"
-                )))
-            })?;
+                ))));
+            }
+        };
         Ok(Some(StoredBlockBodyIndices {
             first_tx_num: range.start,
             tx_count: range.end - range.start,
@@ -988,13 +893,7 @@ impl<N: ProviderNodeTypes> StageCheckpointReader for ArkivProvider<N> {
         if id != StageId::Finish {
             return Ok(None);
         }
-        // Before the store holds a block of its own -- a fresh node, or one
-        // whose head commit carries no block -- reth's own record is still the
-        // only answer there is.
-        match self.store_head_block()? {
-            Some(number) => Ok(Some(StageCheckpoint::new(number))),
-            None => self.inner.get_stage_checkpoint(id),
-        }
+        Ok(Some(StageCheckpoint::new(self.store_head_block()?)))
     }
 
     fn get_stage_checkpoint_progress(&self, _id: StageId) -> ProviderResult<Option<Vec<u8>>> {
@@ -1043,7 +942,6 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
         Ok(Box::new(ArkivStateProvider::latest(
             self.store.clone(),
             GolemAccounts::new(self.store.clone(), commit),
-            Arc::clone(&self.blocks_base),
         )))
     }
 
@@ -1061,78 +959,30 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
             self.store.clone(),
             GolemAccounts::new(self.store.clone(), commit),
             hash,
-            Arc::clone(&self.blocks_base),
         )))
     }
 
-    /// The commit a block hash names, through the commit's host tag.
-    ///
-    /// A hash the store does not know is `StateForHashNotFound` rather than an
-    /// empty state: it means the block is outside the retention window or was
-    /// never adopted, and answering "every account is absent" would be a
-    /// confident lie about a block we simply cannot see.
-    ///
-    /// GolemDB drops a block's tag with its state, so the commit found is one
-    /// it still keeps. If it stops keeping it before a read, the read is
-    /// refused the same way: see [`ArkivStateProvider::at_block`].
+    fn block_commit(&self, number: BlockNumber) -> ProviderResult<CommitId> {
+        self.seals
+            .commits()
+            .commit(number)
+            .ok_or_else(|| ProviderError::other(std::io::Error::other("block commit overflow")))
+    }
+
+    /// Wait only for this exact canonical hash. An unavailable historical
+    /// block must never resolve to the state of a newer head.
     fn commit_of(&self, hash: BlockHash) -> ProviderResult<CommitId> {
-        self.store
-            .commit_by_tag(hash.0)
-            .map_err(|e| {
-                ProviderError::other(std::io::Error::other(format!(
-                    "golemdb commit_by_tag: {e:?}"
-                )))
-            })?
-            .map_or_else(|| self.unadopted(hash), Ok)
+        self.seals
+            .wait_for_commit(&self.store, hash.0, || {
+                self.chain_info().is_ok_and(|head| head.best_hash == hash)
+            })
+            .map_err(|error| match error {
+                CommitWaitError::NotComing(_) => ProviderError::StateForHashNotFound(hash),
+                error => ProviderError::other(error),
+            })
     }
 
-    /// The commit to serve for a block the store has not tagged.
-    ///
-    /// Adoption runs on the canonical-state notification, on a blocking task,
-    /// so reth canonicalises a block a moment before the store commits it. In
-    /// that window a perfectly healthy chain has a canonical head no commit
-    /// carries, and an `eth_call` at `latest` -- which reth has already
-    /// resolved to that hash before it reaches us -- would be refused.
-    ///
-    /// The window is one block wide, deliberately. Adoption commits the tip
-    /// of each canonical notification, so at most the block reth has just
-    /// canonicalised is missing. That block is reth's head, and a read of it
-    /// waits for its commit ([`tip_commit`](Self::tip_commit)).
-    ///
-    /// Beyond one block is not a lag, it is adoption having stopped, and the
-    /// store's head is then genuinely stale. Serving it would answer an
-    /// `eth_call` with state from an arbitrary distance back, which is the
-    /// one failure worth being loud about: a wrong balance reads exactly like
-    /// a right one. A block *behind* the store's head is refused for the same
-    /// reason: its tag is gone, so its state is older than the store keeps.
-    fn unadopted(&self, hash: BlockHash) -> ProviderResult<CommitId> {
-        if self.inner.chain_info()?.best_hash == hash {
-            return self.tip_commit();
-        }
-        let Some(number) = self.inner.block_number(hash)? else {
-            // Not a block reth knows either, so there is nothing to be behind.
-            return Err(ProviderError::StateForHashNotFound(hash));
-        };
-        let adopted = self.store_head_block()?;
-        let next = adopted.map_or(0, |block| block + 1);
-        if number == next {
-            return Ok(self.store.head());
-        }
-        if number < next {
-            return Err(ProviderError::StateForHashNotFound(hash));
-        }
-        tracing::warn!(
-            target: "arkiv-reth",
-            %hash,
-            number,
-            adopted = ?adopted,
-            "the store is more than a block behind; adoption has stopped",
-        );
-        Err(ProviderError::StateForHashNotFound(hash))
-    }
-
-    /// One block's state by number: reth's hash for that number, then the
-    /// tag. Never `commit = number + anything` — see [`state`](crate::state).
+    /// Resolve the canonical hash first to account for pending adoption.
     fn numbered_block_state(&self, number: BlockNumber) -> ProviderResult<StateProviderBox> {
         let hash = self
             .block_hash(number)?
@@ -1143,9 +993,7 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
     /// The stored block a hash names, from the `blocks` segment.
     ///
     /// A direct read: the row's name *is* the block hash, so there is no index
-    /// to consult and no commit to resolve first. `None` means the store has
-    /// no such block, which includes every block written before this node
-    /// started appending them.
+    /// to consult and no commit to resolve first.
     fn stored_block_row(&self, hash: BlockHash) -> ProviderResult<Option<SegmentRow>> {
         self.store
             .segment_get(segments::BLOCKS, SegmentAddress::Key(SegmentKey(hash.0)))
@@ -1385,44 +1233,14 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
         })
     }
 
-    /// The `blocks` row at `ordinal`, or `None` past the end of the segment
-    /// or before the oldest row the store keeps.
-    fn block_row_at(&self, ordinal: SegmentOrdinal) -> ProviderResult<Option<SegmentRow>> {
-        blocks::block_row(&self.store, ordinal)
-    }
-
-    /// The block number of the `blocks` segment's first row, so a height is
-    /// `ordinal + base`; see [`blocks`]. Every block before it exists only in
-    /// reth's database.
-    fn blocks_base(&self) -> ProviderResult<Option<BlockNumber>> {
-        blocks::blocks_base(&self.store, &self.blocks_base, |row| {
-            Ok(Self::header_of_row(row)?.number())
-        })
-    }
-
-    /// The block number the store's head commit holds, if it holds one.
-    ///
-    /// The head commit is tagged with its block hash, and that names the row
-    /// in the `blocks` segment, whose header carries the number. A commit with
-    /// no tag is not a block -- the genesis allocation is one -- and answers
-    /// `None`.
-    fn store_head_block(&self) -> ProviderResult<Option<BlockNumber>> {
-        Ok(self.store_head_num_hash()?.map(|(number, _)| number))
-    }
-
-    /// The block the store's head commit holds, with its hash.
-    fn store_head_num_hash(&self) -> ProviderResult<Option<(BlockNumber, BlockHash)>> {
-        let head = self.store.head();
-        let tag = self.store.tag_of(head).map_err(|e| {
-            ProviderError::other(std::io::Error::other(format!("golemdb tag_of: {e:?}")))
-        })?;
-        let Some(tag) = tag else {
-            return Ok(None);
-        };
-        let hash = BlockHash::from(tag);
-        Ok(self
-            .stored_header(hash)?
-            .map(|header| (header.number(), hash)))
+    /// The durable height excludes any prefill commits.
+    fn store_head_block(&self) -> ProviderResult<BlockNumber> {
+        self.seals
+            .commits()
+            .height(self.store.head())
+            .ok_or_else(|| {
+                ProviderError::other(std::io::Error::other("durable head precedes genesis"))
+            })
     }
 
     /// Whichever half of the Arkiv Store has got further.
@@ -1444,36 +1262,11 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
     /// further of the two is the best answer available, and it is the right
     /// one in both situations.
     fn furthest_tip(&self, inner: BlockNumber) -> ProviderResult<BlockNumber> {
-        Ok(self
-            .store_head_block()?
-            .map_or(inner, |number| number.max(inner)))
+        Ok(self.store_head_block()?.max(inner))
     }
 
-    /// Whether the tier's ordinals *are* reth's transaction numbers.
-    ///
-    /// reth numbers every transaction in the chain from zero, in block order,
-    /// and the `transactions` segment appends in exactly that order — one row
-    /// per transaction, enforced against the sender and receipt counts. So the
-    /// two numberings coincide, but only if the segment begins at the chain's
-    /// first block. A node that started appending partway through has ordinal
-    /// 0 sitting on some later transaction, and serving `transaction_by_id`
-    /// from it would hand back a *different* transaction under the same
-    /// number — the one failure mode here that cannot be noticed afterwards.
-    ///
-    /// So it is a precondition and it is checked. When it does not hold, every
-    /// ordinal-addressed read falls back to reth, which still holds the
-    /// numbering it assigned. Genesis carries no transactions, so the first
-    /// block to append is the one after it.
-    fn ordinals_are_tx_numbers(&self) -> ProviderResult<bool> {
-        let Some(base) = self.blocks_base()? else {
-            return Ok(false);
-        };
-        let genesis = self.chain_spec().genesis().number.unwrap_or_default();
-        Ok(base == genesis + 1)
-    }
-
-    /// A `transactions` row by ordinal, which is reth's `TxNumber` once
-    /// [`ordinals_are_tx_numbers`](Self::ordinals_are_tx_numbers) holds.
+    /// Transaction numbers start at zero and follow append order, including
+    /// across empty blocks, which contribute no transaction rows.
     fn transaction_row_at(
         &self,
         id: TxNumber,
@@ -1509,30 +1302,15 @@ impl<N: ProviderNodeTypes> ArkivProvider<N> {
 
     /// The hash and header of the block at `number`, from the `blocks`
     /// segment, or `None` if the segment does not reach that height.
-    ///
-    /// The dense-ordinal assumption is checked rather than trusted: a row that
-    /// turns out not to be the height asked for means the mapping is wrong,
-    /// and the caller falls back to reth instead of being handed the wrong
-    /// block. A gap cannot arise today — every adopted block appends exactly
-    /// one row — but this is the one place that would silently serve the
-    /// neighbouring block if one ever did.
     fn stored_at_height(
         &self,
         number: BlockNumber,
     ) -> ProviderResult<Option<(BlockHash, HeaderTy<N>)>> {
-        let Some(base) = self.blocks_base()? else {
-            return Ok(None);
-        };
-        let Some(ordinal) = number.checked_sub(base) else {
-            return Ok(None);
-        };
-        let Some(row) = self.block_row_at(ordinal)? else {
+        let Some(row) = blocks::block_row(&self.store, number)? else {
             return Ok(None);
         };
         let header = Self::header_of_row(&row)?;
-        if header.number() != number {
-            return Ok(None);
-        }
+        blocks::check_number(number, header.number())?;
         // The hash is not stored beside the header — it names the row, and a
         // name cannot be read back off one. Re-deriving it is not a second
         // opinion: keccak of the header RLP *is* the block hash, and a
@@ -1615,6 +1393,7 @@ impl<N: ProviderNodeTypes> StateProviderFactory for ArkivProvider<N> {
     ) -> ProviderResult<StateProviderBox> {
         match number_or_tag {
             BlockNumberOrTag::Number(number) => self.numbered_block_state(number),
+            BlockNumberOrTag::Earliest => self.numbered_block_state(0),
             // Every other tag resolves to a block the node considers current.
             // Arkiv commits only blocks it will not reorg, so latest, safe and
             // finalized are all reth's head, once committed.
@@ -1890,35 +1669,15 @@ const fn _satisfies_full_provider<N: ProviderNodeTypes>() {
 pub struct ArkivProviderBuilder {
     store: HostStore,
     seals: std::sync::Arc<arkiv_reth_statemanager::BlockSeals>,
-    /// For a chain whose block 0 comes from a prefill, its genesis file's
-    /// prefill hash; `None` otherwise.
-    prefill: Option<[u8; 32]>,
 }
 
 impl ArkivProviderBuilder {
-    /// Build providers over this store, promoting seals from this registry and
-    /// seeding a fresh store with the chain's genesis accounts. GolemDB has
-    /// already persisted the pricing model when the store is opened. A store
-    /// whose genesis commit lacks block 0's `stateRoot` is refused.
+    /// Build providers over a store initialized by the node at startup.
     pub const fn new(
         store: HostStore,
         seals: std::sync::Arc<arkiv_reth_statemanager::BlockSeals>,
     ) -> Self {
-        Self {
-            store,
-            seals,
-            prefill: None,
-        }
-    }
-
-    /// For a chain whose block 0 comes from a prefill (its genesis file sets
-    /// `config.arkiv.prefilledBlockZeroStateRoot`), the file's prefill hash,
-    /// `ArkivChainSpec::prefill_genesis_hash`. A prefilled chain never has its
-    /// genesis written by the node: it runs only on the store the prefill
-    /// finalized, and only under the genesis file the prefill ran with.
-    pub const fn prefill(mut self, prefill: Option<[u8; 32]>) -> Self {
-        self.prefill = prefill;
-        self
+        Self { store, seals }
     }
 }
 
@@ -1946,28 +1705,6 @@ impl<N: ProviderNodeTypes<Primitives = reth_ethereum::EthPrimitives>> EngineProv
     }
 
     fn build_provider(self, factory: ProviderFactory<N>) -> eyre::Result<Self::Provider> {
-        // The one place that holds both the store and the chain spec, and it
-        // runs once before the chain moves. On a store that already runs this
-        // chain it only checks that, so a restart costs a `head()`, one record
-        // read and one tag lookup. Any store it cannot run on, such as an
-        // unfinished prefill or another chain's, is refused here.
-        let spec = factory.chain_spec();
-        let genesis_hash = spec.genesis_hash();
-        let alloc = arkiv_reth_statemanager::GenesisAccount::from_alloc(&spec.genesis().alloc);
-        if let Some(commit) = prepare_genesis(&self.store, genesis_hash.0, self.prefill, alloc)? {
-            tracing::info!(
-                target: "arkiv-reth",
-                commit = commit.0,
-                accounts = spec.genesis().alloc.len(),
-                "genesis allocation written to the Arkiv store",
-            );
-        }
-        check_genesis_root(
-            &self.store,
-            genesis_hash.0,
-            spec.genesis_header().state_root().0,
-        )?;
-
         // Anchor the overlays on the store's head, not on reth's stage
         // checkpoints.
         //
@@ -1980,18 +1717,14 @@ impl<N: ProviderNodeTypes<Primitives = reth_ethereum::EthPrimitives>> EngineProv
         // frontiers, says what is actually true: everything up to the head is
         // durable, so there is nothing to replay.
         let frontier_store = self.store.clone();
-        let genesis = BlockNumHash::new(
-            spec.genesis().number.unwrap_or_default(),
-            spec.genesis_hash(),
-        );
+        let commits = self.seals.commits();
         factory
             .overlay_manager()
             .set_state_frontiers(Arc::new(move || {
-                let head = head_of::<HeaderTy<N>>(&frontier_store)
-                    .map_err(|e| ProviderError::other(std::io::Error::other(e.to_string())))?
-                    .map_or(genesis, |header| {
-                        BlockNumHash::new(header.number(), header.hash())
-                    });
+                let header = commits
+                    .head_header(&frontier_store)
+                    .map_err(|e| ProviderError::other(std::io::Error::other(e.to_string())))?;
+                let head = BlockNumHash::new(header.number, header.hash_slow());
                 Ok((head, head))
             }))
             .map_err(|_| eyre::eyre!("the overlay manager already has a frontier source"))?;
@@ -2009,13 +1742,8 @@ impl<N: ProviderNodeTypes<Primitives = reth_ethereum::EthPrimitives>> EngineProv
         // then rejects a forkchoice to the real head as unknown. Seeding it
         // from the store's head is what makes the store authoritative for
         // where the chain is -- which is the point of keeping one record.
-        //
-        // A store with no block yet (a fresh chain) has nothing to seed from,
-        // so reth's own answer stands; it is genesis in that case anyway.
-        let inner = match head_of(&self.store)? {
-            Some(latest) => BlockchainProvider::with_latest(factory, latest)?,
-            None => BlockchainProvider::new(factory)?,
-        };
+        let latest = SealedHeader::seal_slow(commits.head_header(&self.store)?);
+        let inner = BlockchainProvider::with_latest(factory, latest)?;
 
         // Where EVM execution reads its state. Without this the engine builds
         // it from reth's database, which this node never writes: every
@@ -2025,15 +1753,13 @@ impl<N: ProviderNodeTypes<Primitives = reth_ethereum::EthPrimitives>> EngineProv
         let evm_store = self.store.clone();
         let evm_seals = self.seals.clone();
         let evm_canonical = inner.canonical_in_memory_state();
-        let evm_base: Arc<OnceLock<BlockNumber>> = Arc::default();
         overlay
             .set_evm_state(Arc::new(move |parent| {
-                let commit = commit_of_tag(&evm_store, &evm_seals, &evm_canonical, parent)?;
+                let commit = parent_commit(&evm_store, &evm_seals, &evm_canonical, parent)?;
                 let provider = ArkivStateProvider::at_block(
                     evm_store.clone(),
                     GolemAccounts::new(evm_store.clone(), commit),
                     parent,
-                    Arc::clone(&evm_base),
                 );
                 Ok(Box::new(provider.into_evm_state_provider()))
             }))
@@ -2049,7 +1775,7 @@ impl<N: ProviderNodeTypes<Primitives = reth_ethereum::EthPrimitives>> EngineProv
 /// parent may not be committed yet. While it is reth's head this waits for
 /// adoption rather than reading the store's head, which would still be the
 /// grandparent's state. Any other parent missing from the store is an error.
-fn commit_of_tag(
+fn parent_commit(
     store: &HostStore,
     seals: &BlockSeals,
     canonical: &CanonicalInMemoryState<reth_ethereum::EthPrimitives>,
@@ -2059,31 +1785,4 @@ fn commit_of_tag(
     seals
         .wait_for_commit(store, parent.0, is_head)
         .map_err(ProviderError::other)
-}
-
-/// The sealed header of the block the store's head commit holds.
-///
-/// `None` when the head commit carries no block -- a fresh chain whose only
-/// commit is the genesis allocation.
-fn head_of<H>(store: &HostStore) -> eyre::Result<Option<SealedHeader<H>>>
-where
-    H: alloy_rlp::Decodable + reth_primitives_traits::BlockHeader,
-{
-    let head = store.head();
-    let Some(tag) = store
-        .tag_of(head)
-        .map_err(|e| eyre::eyre!("golemdb tag_of({}): {e:?}", head.0))?
-    else {
-        return Ok(None);
-    };
-    let row = store
-        .segment_get(segments::BLOCKS, SegmentAddress::Key(SegmentKey(tag)))
-        .map_err(|e| eyre::eyre!("golemdb segment_get(blocks): {e:?}"))?;
-    let Some(row) = row else { return Ok(None) };
-    let [header, _] = row.as_slice() else {
-        eyre::bail!("a blocks row has two columns");
-    };
-    let header: H = alloy_rlp::Decodable::decode(&mut header.as_slice())
-        .map_err(|e| eyre::eyre!("the head block row is not RLP: {e}"))?;
-    Ok(Some(SealedHeader::new(header, BlockHash::from(tag))))
 }

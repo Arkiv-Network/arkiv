@@ -36,12 +36,13 @@ use arkiv_interfaces::gas::OpCost;
 use arkiv_reth_chainspec::ArkivChainSpec;
 use arkiv_reth_executor::ArkivEvmFactory;
 use arkiv_reth_golemdbprovider::{ArkivProvider, ArkivProviderBuilder};
-use arkiv_reth_statemanager::{BlockSeals, HostStore};
+use arkiv_reth_statemanager::{BlockSeals, GenesisAccount, HostStore, prepare_genesis};
 use clap::Parser;
 use clap::builder::RangedU64ValueParser;
 use node::ArkivNode;
 use reth::builder::{DebugNodeLauncher, Node, NodeTypesWithDBAdapter};
 use reth_db::DatabaseEnv;
+use reth_ethereum::chainspec::EthChainSpec;
 
 /// The node types the provider is generic over, with the database bound in.
 type ArkivNodeTypes = NodeTypesWithDBAdapter<ArkivNode, DatabaseEnv>;
@@ -320,7 +321,6 @@ fn main() {
             })
             .clone()
     };
-    let seals = Arc::new(BlockSeals::new());
     let factory_open = open.clone();
     // `run_with_components` rather than `run`: the latter is bound to reth's
     // `ChainSpec`. The components closure gives the non-`node` subcommands
@@ -351,6 +351,17 @@ fn main() {
             })?;
             arkiv_tokenomics::FeeSchedule::from_model(&pricing.model)
                 .map_err(|e| eyre::eyre!("invalid host pricing: {e:?}"))?;
+            let chain = &builder.config().chain;
+            let prefill = chain
+                .prefilled_block_zero_state_root()
+                .map(|_| chain.prefill_genesis_hash().0);
+            let commits = prepare_genesis(
+                &store,
+                chain.genesis_header(),
+                prefill,
+                GenesisAccount::from_alloc(&chain.genesis().alloc),
+            )?;
+            let seals = Arc::new(BlockSeals::new(commits));
             let rpc_store = store.clone();
             let rpc_seals = seals.clone();
             // Arkiv node types: Ethereum's, on ArkivChainSpec, with our executor.
@@ -382,13 +393,9 @@ fn main() {
                     info!(target: "arkiv-reth", "arkiv_* RPC namespace registered");
                     Ok(())
                 });
-            let chain = &builder.config().chain;
-            let prefill = chain
-                .prefilled_block_zero_state_root()
-                .map(|_| chain.prefill_genesis_hash().0);
-            let launcher = builder.engine_api_launcher().with_provider_builder(
-                ArkivProviderBuilder::new(store.clone(), seals.clone()).prefill(prefill),
-            );
+            let launcher = builder
+                .engine_api_launcher()
+                .with_provider_builder(ArkivProviderBuilder::new(store.clone(), seals.clone()));
             let handle = builder
                 .launch_with(DebugNodeLauncher::new(launcher))
                 .await?;

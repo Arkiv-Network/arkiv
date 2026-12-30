@@ -26,7 +26,6 @@
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 
-use alloy_consensus::BlockHeader as _;
 use alloy_eips::BlockNumHash;
 use reth_engine_tree::persistence::{PersistenceAction, PersistenceHandle, PersistenceResult};
 use reth_ethereum::EthPrimitives;
@@ -39,22 +38,22 @@ use crate::host::{BlockSeals, HostStore};
 /// The thread lives as long as the channel: when the engine drops its handle,
 /// `recv` ends and the loop returns.
 pub fn spawn(store: HostStore, seals: Arc<BlockSeals>) -> PersistenceHandle<EthPrimitives> {
-    let _ = &seals;
+    let commits = seals.commits();
     let (sender, receiver) = channel();
     std::thread::Builder::new()
         .name("arkiv-persistence".to_owned())
-        .spawn(move || run(&store, &receiver))
+        .spawn(move || run(&store, commits, &receiver))
         .expect("spawn the arkiv persistence thread");
     PersistenceHandle::new(sender)
 }
 
-fn run(store: &HostStore, receiver: &Receiver<PersistenceAction>) {
+fn run(store: &HostStore, commits: crate::BlockCommits, receiver: &Receiver<PersistenceAction>) {
     while let Ok(action) = receiver.recv() {
         match action {
             PersistenceAction::SaveBlocks(input, reply) => {
                 let asked = input.last_block();
-                match durable(store) {
-                    Ok(Some(durable)) => {
+                match durable(store, commits) {
+                    Ok(durable) => {
                         // The reply is permission to forget, so it is capped
                         // at what reth asked about. The store commits a block
                         // as it is canonicalised and so runs ahead of the
@@ -82,17 +81,6 @@ fn run(store: &HostStore, receiver: &Receiver<PersistenceAction>) {
                             commit_duration: None,
                         });
                     }
-                    Ok(None) => {
-                        // Nothing committed yet. The engine blocks until it
-                        // hears back, so silence is not an option: answer with
-                        // the empty height, which says nothing may be dropped.
-                        debug!(target: "arkiv-reth", "the store holds no block yet");
-                        let _ = reply.send(PersistenceResult {
-                            last_block: BlockNumHash::default(),
-                            last_state_trie_block: BlockNumHash::default(),
-                            commit_duration: None,
-                        });
-                    }
                     Err(error) => {
                         error!(
                             target: "arkiv-reth",
@@ -117,7 +105,7 @@ fn run(store: &HostStore, receiver: &Receiver<PersistenceAction>) {
                     height,
                     "asked to remove committed blocks; the arkiv store cannot rewind",
                 );
-                if let Ok(Some(durable)) = durable(store) {
+                if let Ok(durable) = durable(store, commits) {
                     let _ = reply.send(PersistenceResult {
                         last_block: durable,
                         last_state_trie_block: durable,
@@ -135,27 +123,7 @@ fn run(store: &HostStore, receiver: &Receiver<PersistenceAction>) {
 
 /// How far the store is committed: the block its head commit holds.
 ///
-/// The head commit is tagged with its block hash, which names the row in the
-/// `blocks` segment whose header carries the number. A head commit with no
-/// tag is not a block -- the genesis allocation is one -- and so nothing is
-/// durable yet.
-fn durable(store: &HostStore) -> eyre::Result<Option<BlockNumHash>> {
-    let head = store.head();
-    let Some(tag) = store
-        .tag_of(head)
-        .map_err(|error| eyre::eyre!("tag_of({}): {error:?}", head.0))?
-    else {
-        return Ok(None);
-    };
-    let hash = alloy_primitives::B256::from(tag);
-    let row = store
-        .segment_get(
-            crate::segments::BLOCKS,
-            arkiv_interfaces::store::SegmentAddress::Key(arkiv_interfaces::store::SegmentKey(tag)),
-        )
-        .map_err(|error| eyre::eyre!("segment_get(blocks, {hash}): {error:?}"))?;
-    let Some(row) = row else { return Ok(None) };
-    let block = crate::segments::decode_block(&row)
-        .map_err(|error| eyre::eyre!("decode the head block row: {error}"))?;
-    Ok(Some(BlockNumHash::new(block.header.number(), hash)))
+fn durable(store: &HostStore, commits: crate::BlockCommits) -> eyre::Result<BlockNumHash> {
+    let header = commits.head_header(store)?;
+    Ok(BlockNumHash::new(header.number, header.hash_slow()))
 }

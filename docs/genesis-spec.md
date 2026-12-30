@@ -99,6 +99,30 @@ GolemDB keeps them as long as their commit's history, so a node serves no block
 older than its window. GolemDB commits the value at genesis, so changing it
 changes the genesis hash.
 
+### Current block layout
+
+GolemDB commit 0 holds the store settings. Arkiv starts at block 0 and
+publishes one row per block in `blocks`. The row contains the RLP header
+and ordered transaction hashes. Its key is the block hash and its ordinal
+is the block number. Genesis and other empty blocks have an empty list
+and add no transaction or receipt rows.
+
+| Chain | Commit for block 0 | Commit for block H |
+| --- | --- | --- |
+| Ordinary | 1, with the allocation | `1 + H` |
+| Prefilled from N archives | `N + 2`, at finalization | `N + 2 + H` |
+
+The node seals the state before appending the block row and commit tag.
+Both live outside the state root. At adoption the node checks the sealed
+commit and the returned block ordinal before publishing the branch.
+Pruning leaves retained rows at their original ordinals.
+
+**Store compatibility.** Startup checks the genesis tag, root and keyed
+row at ordinal 0. A store created without a genesis row needs a fresh
+sync or a new prefill. There is no in-place migration. Startup still
+requires retained genesis data, so keep full history if the node must
+restart after genesis would leave the window.
+
 ## 3. Target file format (partly planned)
 
 ```json
@@ -178,7 +202,7 @@ Values are placeholders.
   sealed. The genesis hash is computed from that header, and only then is the
   commit tagged with it (tags live in a segment, outside the root, so there is
   no cycle).
-- **Genesis is one atomic commit.** GolemDB's genesis applies the settings and
+- **Planned single genesis commit.** In the target layout GolemDB applies the settings and
   the user records together as commit 0, so a store is either empty or fully
   initialized; there is no state with engine records but no accounts.
 - **Opening always checks the genesis.** The store has one `open`, and the
@@ -228,7 +252,7 @@ A prefilled chain's block 0 holds entities from archive files, written into Gole
 
 **What it is.** GolemDB's global root after the prefill: `alloc`, every archive's entities, and the prefill record. It is a 32-byte `0x` hex string. Its presence is also what marks a chain as prefilled.
 
-**Who writes it.** `arkiv-reth prefill --finalize`, once, after every archive is in. It asks GolemDB for the root, tags block 0's commit with the block 0 hash that root gives, and writes the root into the file. Nobody writes it by hand.
+**Who writes it.** `arkiv-reth prefill --finalize`, once, after every archive is in. It seals the state, builds the header with that root and commits the keyed row and tag together. It then writes the root into the file. Nobody writes it by hand.
 
 **Why a prefilled chain needs it.** Block 0's hash names the chain, and reth, peers and the consensus client need it as soon as they read the genesis file. That hash depends on the header's `stateRoot`. A chain that is not prefilled rebuilds the root in memory from `alloc` on every start (section 4). A prefilled one cannot: its data is in the archives, not the file, and may be hundreds of gigabytes. The file publishes the answer once:
 
@@ -245,7 +269,8 @@ A chain without the field is unchanged.
 
 **How the node checks it.** With the field set, the node uses it as block 0's `stateRoot` instead of rebuilding one, then checks its store at start:
 
-- the store holds a finalized prefill whose block 0 commit is tagged with this file's block 0 hash, and that commit's root is the field's value;
+- the store holds a finalized prefill whose block 0 commit is tagged with this file's block 0 hash and whose root matches the field
+- the header at `blocks` ordinal 0 matches the header under the genesis hash and the chain spec
 - the file still hashes to the hash the prefill recorded when it started. The hash is keccak256 of the file's contents in a fixed form (parsed, keys sorted, no whitespace) with this field left out, so re-indenting changes nothing, while editing any value (an `alloc` balance, say) is refused. Without this check such an edit would go unnoticed, because block 0's hash comes from the field, not from `alloc`.
 
 Every other store is refused with what to do; the [runbook](prefill-runbook.md#when-the-node-refuses-to-start) lists the messages. Changing the field, or adding it to a chain that has started, makes another chain.

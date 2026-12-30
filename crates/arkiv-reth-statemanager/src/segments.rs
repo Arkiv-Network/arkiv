@@ -179,7 +179,7 @@ impl core::error::Error for SegmentWriteError {}
 
 /// Column 0 is the RLP header; column 1 is its transaction hashes, 32 bytes
 /// each, concatenated.
-fn encode_block(header: &Header, transactions: &[B256]) -> SegmentRow {
+pub(crate) fn encode_block(header: &Header, transactions: &[B256]) -> SegmentRow {
     let mut hashes = Vec::with_capacity(transactions.len() * 32);
     for hash in transactions {
         hashes.extend_from_slice(hash.as_slice());
@@ -226,12 +226,17 @@ impl core::fmt::Display for MalformedRow {
 
 impl core::error::Error for MalformedRow {}
 
-pub fn decode_block(row: &SegmentRow) -> Result<StoredBlock, MalformedRow> {
-    let [header, hashes] = row.as_slice() else {
+/// Read only the header, without allocating the transaction hash list.
+pub fn decode_header(row: &SegmentRow) -> Result<Header, MalformedRow> {
+    let [header, _] = row.as_slice() else {
         return Err(MalformedRow("a blocks row has two columns"));
     };
-    let header =
-        Header::decode(&mut header.as_slice()).map_err(|_| MalformedRow("header is not RLP"))?;
+    alloy_rlp::decode_exact(header).map_err(|_| MalformedRow("header is not RLP"))
+}
+
+pub fn decode_block(row: &SegmentRow) -> Result<StoredBlock, MalformedRow> {
+    let header = decode_header(row)?;
+    let hashes = &row[1];
     if !hashes.len().is_multiple_of(32) {
         return Err(MalformedRow("transaction hashes are not a multiple of 32"));
     }

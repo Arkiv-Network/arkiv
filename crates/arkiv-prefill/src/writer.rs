@@ -156,7 +156,7 @@ mod tests {
         AccountBalancesStore, EntityCreationNoncesStore, EntityStore, ReadMode,
     };
     use arkiv_interfaces::store::{ReadTarget, Store};
-    use arkiv_reth_statemanager::{GenesisAccount, HostStore, seed_genesis};
+    use arkiv_reth_statemanager::{GenesisAccount, HostStore, write_alloc};
 
     use crate::testkit::{ALICE, BOB, CHAIN, line, store};
 
@@ -165,9 +165,10 @@ mod tests {
     fn started(total: u64) -> HostStore {
         let store = store();
         // The alloc commit, written here as genesis would: Alice with 100.
-        seed_genesis(
+        let alloc = store.begin(None).unwrap();
+        write_alloc(
             &store,
-            [0xa1; 32],
+            alloc,
             [GenesisAccount {
                 address: ALICE.parse().unwrap(),
                 balance: U256::from(100),
@@ -175,6 +176,7 @@ mod tests {
             }],
         )
         .unwrap();
+        store.commit(alloc).unwrap();
         let branch = store.begin(None).unwrap();
         prefill::start(&*store, branch, total, [0x4f; 32]).unwrap();
         store.commit(branch).unwrap();

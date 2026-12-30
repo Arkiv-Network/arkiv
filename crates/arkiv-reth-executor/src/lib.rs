@@ -1951,8 +1951,24 @@ mod tests {
     /// An in-memory GolemDB with every engine weight set to `weight`, the
     /// test fee schedule, and a funded sender at genesis.
     pub(crate) fn host_store(weight: u64) -> HostStore {
-        use arkiv_reth_statemanager::{GenesisAccount, seed_genesis};
+        use arkiv_reth_statemanager::{GenesisAccount, OwnedBranch, write_alloc};
+        let store = empty_host_store(weight);
+        let branch = OwnedBranch::begin(&store).unwrap();
+        write_alloc(
+            &store,
+            branch.id(),
+            [GenesisAccount {
+                address: HOST_SENDER,
+                balance: U256::from(HOST_FUNDS),
+                nonce: 0,
+            }],
+        )
+        .unwrap();
+        branch.commit_tagged([0x11; 32]).unwrap();
+        store
+    }
 
+    pub(crate) fn empty_host_store(weight: u64) -> HostStore {
         let mut pricing = arkiv_golemdb::PricingConfig::zero();
         pricing
             .weights
@@ -1965,7 +1981,7 @@ mod tests {
                 .zip([14, 1, 1, 64, 64, 1_000_000])
                 .map(|(name, value)| (name.to_owned(), value)),
         );
-        let store = memory_golemdb(
+        memory_golemdb(
             pricing,
             vec![arkiv_golemdb::HostMeteringSchema {
                 code_version: arkiv_tokenomics::schedule::HOST_CODE_VERSION,
@@ -1974,19 +1990,7 @@ mod tests {
                     .map(str::to_owned)
                     .collect(),
             }],
-        );
-        seed_genesis(
-            &store,
-            [0x11; 32],
-            [GenesisAccount {
-                address: HOST_SENDER,
-                balance: U256::from(HOST_FUNDS),
-                nonce: 0,
-            }],
         )
-        .expect("seed")
-        .expect("fresh");
-        store
     }
 
     /// An in-memory GolemDB with Arkiv's limits, `pricing` and `host_schemas`.
@@ -2014,7 +2018,13 @@ mod tests {
         std::sync::Arc::new(
             arkiv_golemdb::GolemDbStore::open_memory(&arkiv_golemdb::GolemDbConfig {
                 genesis,
-                segments: vec![],
+                segments: arkiv_reth_statemanager::segments::ALL
+                    .iter()
+                    .map(|&(name, columns)| arkiv_golemdb::SegmentSpec {
+                        name: name.to_owned(),
+                        columns,
+                    })
+                    .collect(),
                 host_schemas,
             })
             .expect("open golemdb"),

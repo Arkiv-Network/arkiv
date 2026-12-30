@@ -410,7 +410,9 @@ mod tests {
         let archives = archives(dir.path());
         let alloc = alice();
         let store = store();
-        arkiv_reth_statemanager::seed_genesis(&store, [0xb0; 32], alloc.iter().copied()).unwrap();
+        let branch = arkiv_reth_statemanager::OwnedBranch::begin(&store).unwrap();
+        arkiv_reth_statemanager::write_alloc(&store, branch.id(), alloc.iter().copied()).unwrap();
+        branch.commit_tagged([0xb0; 32]).unwrap();
         let error = refused(&store, &plan(&alloc, &archives));
         assert!(
             error.starts_with("the store holds another chain"),
